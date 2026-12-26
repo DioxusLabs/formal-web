@@ -24,7 +24,7 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 | `RenderingOpportunity` | UA `CreateFrame` (the navigable-creation part of the navigation path, traced from the creation paths) /`NoteUiStateUpdate` (including the next cycle's notes an animating composition makes)/`RenderingOpportunity`/`RenderStarted` (the cycle's deadline is armed at graphics), content `UpdateTheRendering`, graphics `FrameStored` (the top-level frame was stored, which is what satisfies the render cycle's deadline) / `GraphicsComputed`/`Deadline`/`OutOfBandComputed` (the event name is the composition kind, traced immediately before the frame is sent) and `FrameDropped` (a frame from a superseded cycle), UA `MissedFrame` | the render cycle documented in `user_agent/README.md` ("Rendering pipeline"): the rendering-opportunity gate, update the rendering, the three composition kinds, and the depth of the updates the user agent holds |
 | `IndexedDB` | content `IDBFactoryOpen`/`IDBFactoryDeleteDatabase`/`IDBFactoryDatabases`/`IDBDatabaseTransaction`/`IDBDatabaseClose`/`IDBDatabaseCreateObjectStore`/`IDBDatabaseDeleteObjectStore`/`IDBObjectStoreCreateIndex`/`IDBObjectStoreDeleteIndex`/`IDBTransactionCommit`/`IDBTransactionAbort`/`AsynchronouslyExecuteRequest`/`AsynchronouslyExecuteRequestAgain`, net `AddToConnectionQueue`/`CreateTransaction`/`UpdateParallelStoreAndIndexSets`/`AddToParallelRequestList`/`DispatchExecuteRequest`/`BeginCommitATransaction`/`AbortATransaction`/`RecordTransactionCommitted`/`SetClosePendingFlag`/`RecordDispatchedVersionChangeEvent`/`SnapshotTheSetOfDatabases`/`DescribeDatabase`/`CompleteDescribeDatabase`/`OpenADatabaseConnection`/`DeleteADatabase`/`WaitForAllEventsToBeFired`/`UpgradeADatabase`/`ExecuteRequest`/`StartATransaction`/`WriteOutstandingChanges`/`WaitForUpgradeTransactionToFinish`/`FinishDeletingADatabase`/`CloseADatabaseConnection`/`ForceCloseADatabaseConnection`/`RequestEventFinished`/`TransactionInactive`/`AutomaticallyCommitATransaction`, content `FireUpgradeNeededEvent`/`FireEventAtOpenRequest`/`FireVersionChangeEvent`/`FireASuccessEvent`/`FireAnErrorEvent`/`FireAbortErrorAtRequest`/`AbortTransactionSteps`/`FireCompleteEvent`/`FireAbortEvent`/`FireCloseEvent`/`SettlePromise`/`ReturnFromUpgradeNeededHandler`/`ReturnFromVersionChangeHandler`/`ReturnFromSuccessHandler`/`ReturnFromErrorHandler`/`ReturnFromCompleteHandler`/`ReturnFromAbortHandler`/`ReturnFromOtherHandler`/`CleanupATransaction` | the Indexed Database state machine from `IndexedDB.tla` (the design document's model): connection queues, open/upgrade/blocking waits, upgrade transactions, request execution and transaction commit, with transaction ids aliased from the implementation's ids to the model's creation sequence |
 | `MessagePort` | content `NewChannel`/`PostMessage`/`ReceiveMessage`/`Transfer`/`TransferReceive`, UA `RouteMessage`, content `RunTask` (the last two are the implementation-level routing/task events, skipped by the coarse trace consumer) | the cross-process port workflow mapped to the HTML spec's channel messaging steps: channel creation, the FIFO port message queue ordering (each `ReceiveMessage` pop is checked against the abstract queue head), and the transfer/transfer-receive transitions |
-| `FileSystem` | content `StorageManagerGetDirectory`/`FileSystemDirectoryHandleGetFileHandle`/`FileSystemDirectoryHandleRemoveEntry`/`FileSystemFileHandleCreateWritable`/`WriteAChunkWithBufferSource`/`WriteAChunkWithFile`/`CloseAlgorithm`/`WriteAChunkRejectedInScript`/`WritableStreamAbort`/`FileSystemFileHandleCreateSyncAccessHandle`/`FileSystemSyncAccessHandleRead`/`FileSystemSyncAccessHandleWrite`/`FileSystemSyncAccessHandleClose`/`FileSystemFileHandleGetFile`/`BlobGetStream`/`RunTask`/`ResumeWorker`/`Unload`, net `GetDirectorySteps`/`GetFileHandleSteps`/`RemoveEntrySteps`/`CreateWritableSteps`/`WriteAChunkSteps`/`WriteCopyChunk`/`CloseAlgorithmSteps`/`AbortAlgorithmSteps`/`CreateSyncAccessHandleSteps`/`ReadSteps`/`WriteSteps`/`CloseSteps`/`GetFileSteps`/`GetStreamSteps`/`ReadChunk`/`ReleaseEnvironment` | the File System Standard state machine from `FileSystem.tla`: locators, entries and locks, writable streams, sync access handles, get stream reads, script/parallel task queues and worker resumption, in a window and a dedicated worker |
+| `FileSystem` | content `StorageManagerGetDirectory`/`FileSystemDirectoryHandleGetFileHandle`/`FileSystemDirectoryHandleRemoveEntry`/`FileSystemFileHandleCreateWritable`/`WriteAChunkWithBufferSource`/`WriteAChunkWithFile`/`CloseAlgorithm`/`WriteAChunkRejectedInScript`/`WritableStreamAbort`/`FileSystemFileHandleCreateSyncAccessHandle`/`FileSystemSyncAccessHandleRead`/`FileSystemSyncAccessHandleWrite`/`FileSystemSyncAccessHandleClose`/`FileSystemFileHandleGetFile`/`BlobGetStream`/`RunTask`/`ResumeWorker`/`Unload`, net `StartFileSystemOperation`/`GetDirectorySteps`/`GetFileHandleSteps`/`RemoveEntrySteps`/`CreateWritableSteps`/`WriteAChunkSteps`/`WriteCopyChunk`/`CloseAlgorithmSteps`/`AbortAlgorithmSteps`/`CreateSyncAccessHandleSteps`/`ReadSteps`/`WriteSteps`/`CloseSteps`/`GetFileSteps`/`GetStreamSteps`/`ReadChunk`/`ReleaseEnvironment` | the File System Standard state machine from `FileSystem.tla`: per-storage-key file system queues and worker-pool operation dispatch/completion, locators, entries and locks, writable streams, sync access handles, get stream reads, script/parallel task queues and worker resumption, in a window, a child frame on a second storage key, and a dedicated worker |
 
 ### Navigation scope
 
@@ -371,7 +371,11 @@ action, and is deferred.
 ### FileSystem scope
 
 `FileSystem.tla` models the script objects on the content side and the parallel
-state on net, joined by `fileSystemQueue` and per-environment task queues.
+state on net, joined by per-storage-key `fileSystemQueues` and per-environment
+task queues.  `StartFileSystemOperation` marks a key's queue head as dispatched
+to the worker pool without removing it; only the completion action for that
+head removes it and clears `activeOperations[key]`, so each key runs one
+operation at a time while different keys can be in flight together.
 Each realm (window or dedicated worker) has its own file system environment id,
 which every `FileSystem` trace event carries as its first argument; the trace
 consumer's `TraceEnvironments` is the set of ids in the trace and
@@ -385,10 +389,14 @@ Content traces script calls before sending their request to net (the script
 actions), traces `RunTask` when a `FileSystemTask` runs on the window or worker
 event loop, `ResumeWorker` after a synchronous reply returns, and `Unload`
 when a document or worker tears down before sending `ReleaseEnvironment`.  Net
-traces each file system queue step before queueing its task back to content,
-emits `ReadChunk` for the whole-byte-sequence read and for the loop close
-before sending the stream chunk task, and traces `ReleaseEnvironment` when the
-request arrives.  A get-stream read takes a shared lock on its file entry for
+traces `StartFileSystemOperation` when a storage key's queue head is
+dispatched to the file system worker pool, each queue step when its worker
+completes and the head is removed, `ReadChunk` for the whole-byte-sequence read
+and for the loop close before sending the stream chunk task, and
+`ReleaseEnvironment` when the environment release marker runs.  Each net event
+carries the storage key as its last argument; the trace renderer maps storage
+keys to the model's `StorageKeys` and environments to their keys so script
+actions enqueue onto the environment's key queue.  A get-stream read takes a shared lock on its file entry for
 the duration of the read; the model's `LocksMatchHolders` counts that lock.  Net's `GetDirectorySteps`/`GetFileHandleSteps`/
 `CreateWritableSteps`/`CreateSyncAccessHandleSteps` events carry the code id
 the request created so the renderer can renumber later references.
@@ -402,9 +410,10 @@ streamed after more than one write therefore has a different chunk count than
 the model's `ReadChunk` actions.  The verification page writes a single chunk
 to the file it streams.  `verification/filesystem-trace-page.html` drives the
 window workflow (getDirectory, getFileHandle, createWritable with buffer and
-File chunks, close, rejected write, abort, getFile, get stream, removeEntry)
-and a data-URL dedicated worker that creates a sync access handle and runs
-write, read and close.
+File chunks, close, rejected write, abort, getFile, get stream, removeEntry),
+a child frame on its own file URL with a second storage key, and a data-URL
+dedicated worker that creates a sync access handle and runs write, read and
+close.
 
 ### Adding a spec
 

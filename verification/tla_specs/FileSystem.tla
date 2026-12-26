@@ -41,6 +41,8 @@ CONSTANTS
     \* Windows and dedicated workers, and which of them are workers.
     Environments,
     Workers,
+    \* Storage keys whose file system queues run independently.
+    StorageKeys,
     \* File names in the root, chunk values, and the most chunks a file holds.
     Names,
     Values,
@@ -74,8 +76,11 @@ VARIABLES
     promises,              \* promises returned by methods and sink algorithms
     alive, paused,         \* the event loops themselves
 
+    environmentStorageKeys, \* environment -> its storage key
+
     \* Communication
-    fileSystemQueue,  \* messages from event loops to parallel steps
+    fileSystemQueues, \* storage key -> sequence of queued messages
+    activeOperations, \* storage key -> whether a pool job is in flight
     taskQueues,       \* environment -> sequence of queued tasks
     syncReply,        \* what each paused worker receives
 
@@ -86,8 +91,8 @@ parallelState == << locators, entries, writables, accessHandles, reads,
                     releasedEnvironments >>
 scriptObjects == << fsDirectoryHandles, fsFileHandles, fsWritables,
                     fsSyncAccessHandles, blobFiles, readableStreams, promises,
-                    alive, paused >>
-communication == << fileSystemQueue, taskQueues, syncReply >>
+                    alive, paused, environmentStorageKeys >>
+communication == << fileSystemQueues, activeOperations, taskQueues, syncReply >>
 vars == << parallelState, scriptObjects, communication, syncCount, history,
            copies >>
 
@@ -100,7 +105,7 @@ StreamIds == 1..MaxStreams
 PromiseIds == 1..MaxPromises
 \* One locator for the root directory and one for each file name, and one file
 \* handle for each environment and name. 0 stands for null.
-LocatorIds == 1..(Cardinality(Names) + 1)
+LocatorIds == 1..(Cardinality(StorageKeys) * (Cardinality(Names) + 1))
 FileHandleIds == 1..(Cardinality(Environments) * Cardinality(Names))
 
 \* Identifiers are handed out in increasing order.
@@ -131,7 +136,7 @@ Symmetry == Permutations(Values)
 \*   entry, version   a file reference
 \*   error    the DOMException name, or "none"
 Msg(type, env) ==
-    [type |-> type, env |-> env, call |-> 0, id |-> 0, name |-> "",
+    [type |-> type, env |-> env, key |-> environmentStorageKeys[env], call |-> 0, id |-> 0, name |-> "",
      locator |-> 0,
      flag |-> FALSE, data |-> <<>>, entry |-> 0, version |-> 0,
      error |-> "none"]
@@ -152,13 +157,13 @@ Reply(ok, data) == [ready |-> TRUE, ok |-> ok, data |-> data]
 \*   count    https://fs.spec.whatwg.org/#file-entry-shared-lock-count
 \* "modification timestamp" and "query access" are left out.
 AbsentEntry ==
-    [used |-> FALSE, present |-> FALSE, name |-> "", data |-> <<>>,
-     version |-> 0, lock |-> "open", count |-> 0]
+    [used |-> FALSE, present |-> FALSE, name |-> "", key |-> CHOOSE k \in StorageKeys : TRUE,
+     data |-> <<>>, version |-> 0, lock |-> "open", count |-> 0]
 
 \* A new child of the root, as created by getFileHandle() steps 5.5.6 to 5.5.10:
 \* "Let child be a new file entry" with an empty byte sequence.
-NewEntry(name) ==
-    [used |-> TRUE, present |-> TRUE, name |-> name, data |-> <<>>,
+NewEntry(key, name) ==
+    [used |-> TRUE, present |-> TRUE, name |-> name, key |-> key, data |-> <<>>,
      version |-> 1, lock |-> "open", count |-> 0]
 
 \* Parallel state of a writable stream, keyed by stream id.
@@ -214,16 +219,16 @@ NoStream == [state |-> "none", env |-> NoSwap.env, entry |-> 0,
 \*   root     the opaque string of the bucket file system
 \*   path     the segments from the root, the first being the empty string
 \* A message or handle holding a locator's id stands for holding a signed copy.
-NoLocator == [created |-> FALSE, kind |-> "directory", root |-> "", path |-> <<>>]
-Locator(kind, path) ==
-    [created |-> TRUE, kind |-> kind, root |-> "bucket", path |-> path]
-RootLocator == Locator("directory", <<"">>)
-ChildLocator(name) == Locator("file", <<"", name>>)
+NoLocator == [created |-> FALSE, kind |-> "directory", root |-> "", key |-> CHOOSE k \in StorageKeys : TRUE, path |-> <<>>]
+Locator(kind, key, path) ==
+    [created |-> TRUE, kind |-> kind, root |-> "bucket", key |-> key, path |-> path]
+RootLocator(key) == Locator("directory", key, <<"">>)
+ChildLocator(key, name) == Locator("file", key, <<"", name>>)
 
 \* "Enqueue the following steps to the file system queue".
 \* https://fs.spec.whatwg.org/#file-system-queue
 EnqueueToFileSystemQueue(message) ==
-    fileSystemQueue' = Append(fileSystemQueue, message)
+    fileSystemQueues' = [fileSystemQueues EXCEPT ![message.key] = Append(@, message)]
 
 \* An environment runs script while it is loaded and its thread is not paused.
 CanRun(env) == alive[env] /\ ~paused[env]
@@ -266,9 +271,9 @@ NameOf(l) == locators[l].path[2]
 
 \* https://fs.spec.whatwg.org/#locating-an-entry, for a file locator with path << "", name >>.
 \* 0 stands for null. A locator follows whatever entry has that name now. Streams, access handles and Files keep an entry id.
-Locate(name) ==
-    IF \E e \in EntryIds : entries[e].present /\ entries[e].name = name
-    THEN CHOOSE e \in EntryIds : entries[e].present /\ entries[e].name = name
+Locate(key, name) ==
+    IF \E e \in EntryIds : entries[e].present /\ entries[e].key = key /\ entries[e].name = name
+    THEN CHOOSE e \in EntryIds : entries[e].present /\ entries[e].key = key /\ entries[e].name = name
     ELSE 0
 
 \* https://fs.spec.whatwg.org/#file-entry-lock-take, the steps that decide "success" or "failure".
@@ -317,17 +322,20 @@ FirstFree(set, IsFree(_)) ==
 (* Script calls. Each is enabled by script objects alone.                  *)
 
 \* Frame shorthands for script calls.
-ScriptUnchanged == << alive, fsDirectoryHandles, fsFileHandles, fsSyncAccessHandles, blobFiles, readableStreams >>
-Untouched == << parallelState, syncReply, taskQueues, history, copies >>
+ScriptUnchanged == << alive, fsDirectoryHandles, fsFileHandles, fsSyncAccessHandles, blobFiles, readableStreams, environmentStorageKeys >>
+Untouched == << parallelState, activeOperations, syncReply, taskQueues, history, copies >>
 
 \* https://fs.spec.whatwg.org/#dom-storagemanager-getdirectory
 \* Script creates the promise, obtains the storage key and enqueues the rest.
 \* Discrepancy: the standard runs every step on the event loop.
-StorageManagerGetDirectory(env) ==
+StorageManagerGetDirectory(env, key) ==
     /\ CanRun(env) /\ ~fsDirectoryHandles[env].created
+    /\ key \in StorageKeys
+    /\ environmentStorageKeys' = [environmentStorageKeys EXCEPT ![env] = key]
     /\ NewCall(env)
-    /\ EnqueueToFileSystemQueue([Msg("get_directory", env) EXCEPT !.call = NextPromise])
-    /\ UNCHANGED << ScriptUnchanged, fsWritables, paused, syncCount, Untouched >>
+    /\ EnqueueToFileSystemQueue([Msg("get_directory", env) EXCEPT !.key = key, !.call = NextPromise])
+    /\ UNCHANGED << alive, fsDirectoryHandles, fsFileHandles, fsSyncAccessHandles, blobFiles, readableStreams,
+                    fsWritables, paused, syncCount, Untouched >>
 
 \* https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-getfilehandle
 FileSystemDirectoryHandleGetFileHandle(env, name, create) ==
@@ -426,7 +434,7 @@ WriteAChunkRejectedInScript(env, w) ==
     /\ fsWritables' = [fsWritables EXCEPT ![w].state = "errored"]
     /\ IF ReleaseOnSinkFailure
        THEN EnqueueToFileSystemQueue([Msg("abort_writable", env) EXCEPT !.id = w])
-       ELSE UNCHANGED fileSystemQueue
+       ELSE UNCHANGED << fileSystemQueues >>
     /\ UNCHANGED << ScriptUnchanged, promises, paused, syncCount, Untouched >>
 
 \* abort() on the stream: https://streams.spec.whatwg.org/#writable-stream-abort
@@ -446,7 +454,7 @@ WritableStreamAbort(env, w) ==
             /\ EnqueueToFileSystemQueue([Msg("abort_writable", env) EXCEPT !.id = w])
        \* A write is in flight: RunTask enqueues the step when it settles.
        ELSE /\ fsWritables' = [fsWritables EXCEPT ![w].state = "aborting"]
-            /\ UNCHANGED fileSystemQueue
+            /\ UNCHANGED << fileSystemQueues >>
     /\ UNCHANGED << ScriptUnchanged, promises, paused, syncCount, Untouched >>
 
 \* https://fs.spec.whatwg.org/#dom-filesystemfilehandle-createsyncaccesshandle
@@ -499,7 +507,7 @@ FileSystemSyncAccessHandleClose(env, a) ==
     \* Step 5: "Enqueue the following steps to the file system queue".
     /\ EnqueueToFileSystemQueue([Msg("access_close", env) EXCEPT !.id = a])
     /\ UNCHANGED << alive, fsDirectoryHandles, fsFileHandles, fsWritables, blobFiles, readableStreams,
-                    promises, syncCount, Untouched >>
+                    environmentStorageKeys, promises, syncCount, Untouched >>
 
 \* https://fs.spec.whatwg.org/#dom-filesystemfilehandle-getfile
 FileSystemFileHandleGetFile(env, h) ==
@@ -530,18 +538,25 @@ BlobGetStream(env, f, s) ==
     /\ EnqueueToFileSystemQueue([Msg("get_stream", env) EXCEPT !.id = s,
              !.entry = blobFiles[f].entry, !.version = blobFiles[f].version])
     /\ UNCHANGED << alive, fsDirectoryHandles, fsFileHandles, fsWritables, fsSyncAccessHandles, blobFiles,
-                    promises, paused, syncCount, Untouched >>
+                    environmentStorageKeys, promises, paused, syncCount, Untouched >>
 
 -----------------------------------------------------------------------------
 (* Parallel steps. They read and change parallel state only.                *)
 
 \* The message being processed.
-Head_ == Head(fileSystemQueue)
+EmptyMessage ==
+    [type |-> "", env |-> "", key |-> CHOOSE k \in StorageKeys : TRUE, call |-> 0,
+     id |-> 0, name |-> "", locator |-> 0, flag |-> FALSE, data |-> <<>>,
+     entry |-> 0, version |-> 0, error |-> "none"]
+
+HeadOf(key) ==
+    IF fileSystemQueues[key] = <<>> THEN EmptyMessage ELSE Head(fileSystemQueues[key])
 
 \* "Queue a storage task" back to the sender.
-QueueAStorageTask(task) == QueueAGlobalTask(Head_.env, task)
-Result(type, error) ==
-    [Msg(type, Head_.env) EXCEPT !.call = Head_.call, !.id = Head_.id,
+QueueAStorageTask(key, task) == QueueAGlobalTask(HeadOf(key).env, task)
+Result(key, type, error) ==
+    [Msg(type, HeadOf(key).env) EXCEPT !.key = HeadOf(key).key,
+                                 !.call = HeadOf(key).call, !.id = HeadOf(key).id,
                                  !.error = error]
 
 QueueUnchanged == << scriptObjects, syncCount, releasedEnvironments >>
@@ -551,20 +566,20 @@ QueueUnchanged == << scriptObjects, syncCount, releasedEnvironments >>
 \* locator. Every handle for the storage key gets the same locator, so
 \* isSameEntry() holds across getDirectory() calls.
 \* Discrepancy: the standard does not queue a task here.
-GetDirectorySteps ==
-    /\ locators' = [locators EXCEPT ![LocatorId(RootLocator)] = RootLocator]
-    /\ QueueAStorageTask([Result("got_directory", "none") EXCEPT
-                              !.locator = LocatorId(RootLocator)])
+GetDirectorySteps(key) ==
+    /\ locators' = [locators EXCEPT ![LocatorId(RootLocator(HeadOf(key).key))] = RootLocator(HeadOf(key).key)]
+    /\ QueueAStorageTask(key, [Result(key, "got_directory", "none") EXCEPT
+                              !.locator = LocatorId(RootLocator(HeadOf(key).key))])
     /\ UNCHANGED << QueueUnchanged, entries, writables, accessHandles, reads,
                     syncReply, history, copies >>
 
 \* https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-getfilehandle, steps 5.1 to 5.5.
 \* Step 5.1 (valid file name) and step 5.3 (access) always pass here. Step
 \* 5.5.4.1.1, a directory with that name, cannot occur.
-GetFileHandleSteps ==
-    LET m == Head_
+GetFileHandleSteps(key) ==
+    LET m == HeadOf(key)
         \* Step 5.2: locate the entry for name.
-        found == Locate(m.name)
+        found == Locate(m.key, m.name)
         \* Steps 5.5.6 to 5.5.10: create the child when "create" is true.
         create == found = 0 /\ m.flag
         free == {e \in EntryIds : ~entries[e].used}
@@ -575,7 +590,7 @@ GetFileHandleSteps ==
     IN
     /\ IF create /\ free # {}
        THEN LET e == CHOOSE i \in free : \A j \in free : i <= j IN
-            /\ entries' = [entries EXCEPT ![e] = NewEntry(m.name)]
+            /\ entries' = [entries EXCEPT ![e] = NewEntry(m.key, m.name)]
             /\ history' = [history EXCEPT ![e] = << <<>> >>]
        ELSE UNCHANGED << entries, history >>
     \* Steps 5.5 and 5.5.12: queue the task that resolves or rejects.
@@ -583,12 +598,12 @@ GetFileHandleSteps ==
     \* this's locator and name, signs it, and sends it with the task.
     /\ locators' =
           IF error = "none"
-          THEN [locators EXCEPT ![LocatorId(ChildLocator(m.name))] =
-                    ChildLocator(m.name)]
+          THEN [locators EXCEPT ![LocatorId(ChildLocator(m.key, m.name))] =
+                    ChildLocator(m.key, m.name)]
           ELSE locators
-    /\ QueueAStorageTask([Result("got_file_handle", error) EXCEPT
+    /\ QueueAStorageTask(key, [Result(key, "got_file_handle", error) EXCEPT
                               !.locator = IF error = "none"
-                                   THEN LocatorId(ChildLocator(m.name)) ELSE 0,
+                                   THEN LocatorId(ChildLocator(m.key, m.name)) ELSE 0,
                               !.name = m.name])
     /\ UNCHANGED << QueueUnchanged, writables, accessHandles, reads,
                     syncReply, copies >>
@@ -597,9 +612,9 @@ GetFileHandleSteps ==
 \*
 \* Discrepancy: these steps check no lock. We reject a locked entry with
 \* "NoModificationAllowedError".
-RemoveEntrySteps ==
+RemoveEntrySteps(key) ==
     \* Step 4.2: locate the entry.
-    LET e == Locate(Head_.name)
+    LET e == Locate(HeadOf(key).key, HeadOf(key).name)
         \* Step 4.4.5: "NotFoundError" when no child matches.
         error == IF e = 0 THEN "NotFoundError"
                  ELSE IF entries[e].lock # "open"
@@ -611,16 +626,16 @@ RemoveEntrySteps ==
                   THEN [entries EXCEPT ![e].present = FALSE]
                   ELSE entries
     \* Step 4.4.4.1.4: resolve with undefined.
-    /\ QueueAStorageTask(Result("settled", error))
+    /\ QueueAStorageTask(key, Result(key, "settled", error))
     /\ UNCHANGED << QueueUnchanged, locators, writables, accessHandles, reads,
                     syncReply, history, copies >>
 
 \* https://fs.spec.whatwg.org/#dom-filesystemfilehandle-createwritable, steps 5.1 to 5.7.
 \* RunTask runs steps 5.7.2 and 5.7.4.
-CreateWritableSteps ==
-    LET m == Head_
+CreateWritableSteps(key) ==
+    LET m == HeadOf(key)
         \* Step 5.1: locate the entry.
-        e == Locate(NameOf(m.locator))
+        e == Locate(m.key, NameOf(m.locator))
         free == {w \in WritableIds : ~writables[w].open /\ writables[w].entry = 0}
         \* Step 5.4: "NotFoundError". Step 5.7.1: "NoModificationAllowedError".
         error == IF e = 0 THEN "NotFoundError"
@@ -642,8 +657,8 @@ CreateWritableSteps ==
                    data |-> IF m.flag THEN entries[e].data ELSE <<>>,
                    copyActive |-> FALSE, copyEntry |-> 0, copyVersion |-> 0,
                    copyPos |-> 0]]
-            /\ QueueAStorageTask([Result("got_writable", error) EXCEPT !.id = w])
-       ELSE /\ QueueAStorageTask(Result("settled", error))
+            /\ QueueAStorageTask(key, [Result(key, "got_writable", error) EXCEPT !.id = w])
+       ELSE /\ QueueAStorageTask(key, Result(key, "settled", error))
             /\ UNCHANGED << entries, writables >>
     /\ UNCHANGED << QueueUnchanged, locators, accessHandles, reads, syncReply,
                     history, copies >>
@@ -661,8 +676,8 @@ DropSwap(w) ==
 \*
 \* Discrepancy: step 3.2 changes [[buffer]] inside a storage task. The buffer is
 \* the swap file, so it changes here and the task only settles p.
-WriteAChunkSteps ==
-    LET m == Head_
+WriteAChunkSteps(key) ==
+    LET m == HeadOf(key)
         w == m.id
         \* Step 3.2.3.7.1: the bytes of a Blob. A file reference is readable while its
         \* snapshot state matches the entry. https://w3c.github.io/FileAPI/#snapshot-state
@@ -715,7 +730,7 @@ WriteAChunkSteps ==
                  THEN copies \cup {<<m.entry, m.version, bytes>>}
                  ELSE copies
     \* Steps 3.2.3.14 and 3.2.3.16: reject or resolve p.
-    /\ QueueAStorageTask(Result("sink_done", error))
+    /\ QueueAStorageTask(key, Result(key, "sink_done", error))
     /\ UNCHANGED << QueueUnchanged, locators, accessHandles, reads, syncReply,
                     history >>
 
@@ -743,7 +758,7 @@ WriteCopyChunk(env, w, value) ==
                  THEN copies \cup {<<e, writables[w].copyVersion, source>>}
                  ELSE copies
     /\ UNCHANGED << locators, accessHandles, reads, releasedEnvironments,
-                    scriptObjects, syncReply, fileSystemQueue, taskQueues,
+                    scriptObjects, syncReply, fileSystemQueues, activeOperations, taskQueues,
                     syncCount, history >>
 
 \* closeAlgorithm, steps 4.2.1 to 4.2.2.4.2 of
@@ -756,11 +771,11 @@ WriteCopyChunk(env, w, value) ==
 \* Discrepancy: a rejection aborts "these steps" before step 4.2.2.4, and an
 \* errored stream runs no further sink algorithm. We release the lock here.
 \*   https://streams.spec.whatwg.org/#writable-stream-finish-in-flight-close-with-error
-CloseAlgorithmSteps(fails) ==
-    LET w == Head_.id
+CloseAlgorithmSteps(key, fails) ==
+    LET w == HeadOf(key).id
         e == writables[w].entry
     IN
-    /\ OwnsSwap(Head_)
+    /\ OwnsSwap(HeadOf(key))
     /\ IF ~fails
        \* Step 4.2.2.3: set the entry's binary data to [[buffer]].
        \* Step 4.2.2.4.1: "Release the lock on" [[file]].
@@ -774,7 +789,7 @@ CloseAlgorithmSteps(fails) ==
                ELSE UNCHANGED << entries, writables >>
             /\ UNCHANGED history
     \* Step 4.2.2.4.2: resolve closeResult, or reject it.
-    /\ QueueAStorageTask(Result("sink_closed",
+    /\ QueueAStorageTask(key, Result(key, "sink_closed",
                      IF fails THEN "AbortError" ELSE "none"))
     /\ UNCHANGED << QueueUnchanged, locators, accessHandles, reads, syncReply,
                     copies >>
@@ -783,18 +798,18 @@ CloseAlgorithmSteps(fails) ==
 \* https://fs.spec.whatwg.org/#create-a-new-filesystemwritablefilestream
 \* Also the release after a rejected chunk. It does nothing when the lock has
 \* already been released.
-AbortAlgorithmSteps ==
-    /\ IF OwnsSwap(Head_) THEN DropSwap(Head_.id)
+AbortAlgorithmSteps(key) ==
+    /\ IF OwnsSwap(HeadOf(key)) THEN DropSwap(HeadOf(key).id)
        ELSE UNCHANGED << entries, writables >>
     /\ UNCHANGED << QueueUnchanged, locators, accessHandles, reads, syncReply,
                     taskQueues, history, copies >>
 
 \* https://fs.spec.whatwg.org/#dom-filesystemfilehandle-createsyncaccesshandle, steps 6.1 to 6.8.
 \* RunTask runs steps 6.8.2 and 6.8.3.
-CreateSyncAccessHandleSteps ==
-    LET m == Head_
+CreateSyncAccessHandleSteps(key) ==
+    LET m == HeadOf(key)
         \* Step 6.1: locate the entry.
-        e == Locate(NameOf(m.locator))
+        e == Locate(m.key, NameOf(m.locator))
         free == {a \in AccessIds : ~accessHandles[a].open /\ accessHandles[a].entry = 0}
         \* Step 6.5: "NotFoundError". Step 6.8.1: "NoModificationAllowedError".
         error == IF e = 0 THEN "NotFoundError"
@@ -808,8 +823,8 @@ CreateSyncAccessHandleSteps ==
             /\ entries' = [entries EXCEPT ![e] = Take(@, "exclusive")]
             /\ accessHandles' = [accessHandles EXCEPT ![a] =
                   [open |-> TRUE, env |-> m.env, entry |-> e]]
-            /\ QueueAStorageTask([Result("got_access", error) EXCEPT !.id = a])
-       ELSE /\ QueueAStorageTask(Result("settled", error))
+            /\ QueueAStorageTask(key, [Result(key, "got_access", error) EXCEPT !.id = a])
+       ELSE /\ QueueAStorageTask(key, Result(key, "settled", error))
             /\ UNCHANGED << entries, accessHandles >>
     /\ UNCHANGED << QueueUnchanged, locators, writables, reads, syncReply,
                     history, copies >>
@@ -819,49 +834,49 @@ OwnsAccess(m) == accessHandles[m.id].open /\ accessHandles[m.id].env = m.env
 
 \* https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-read, the part that reads the entry's binary
 \* data. The model reads the whole file. The position cursor is left out.
-ReadSteps ==
-    /\ OwnsAccess(Head_)
-    /\ syncReply' = [syncReply EXCEPT ![Head_.env] =
-          Reply(TRUE, entries[accessHandles[Head_.id].entry].data)]
+ReadSteps(key) ==
+    /\ OwnsAccess(HeadOf(key))
+    /\ syncReply' = [syncReply EXCEPT ![HeadOf(key).env] =
+          Reply(TRUE, entries[accessHandles[HeadOf(key).id].entry].data)]
     /\ UNCHANGED << parallelState, scriptObjects, taskQueues, syncCount, history, copies >>
 
 \* https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-write, the part that changes the data: "Let
 \* fileContents be a copy of" the binary data, splice the buffer in, and set the
 \* binary data to the result. The version increases, so earlier Files become
 \* unreadable.
-WriteSteps ==
-    LET e == accessHandles[Head_.id].entry
-        result == Splice(entries[e].data, 0, Head_.data)
+WriteSteps(key) ==
+    LET e == accessHandles[HeadOf(key).id].entry
+        result == Splice(entries[e].data, 0, HeadOf(key).data)
     IN
-    /\ OwnsAccess(Head_)
+    /\ OwnsAccess(HeadOf(key))
     /\ entries' = [entries EXCEPT ![e].data = result, ![e].version = @ + 1]
     /\ history' = [history EXCEPT ![e] = Append(@, result)]
-    /\ syncReply' = [syncReply EXCEPT ![Head_.env] = Reply(TRUE, <<>>)]
+    /\ syncReply' = [syncReply EXCEPT ![HeadOf(key).env] = Reply(TRUE, <<>>)]
     /\ UNCHANGED << QueueUnchanged, locators, writables, accessHandles, reads,
                     taskQueues, copies >>
 
 \* https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-close, step 5.
-CloseSteps ==
-    LET a == Head_.id IN
-    /\ OwnsAccess(Head_)
+CloseSteps(key) ==
+    LET a == HeadOf(key).id IN
+    /\ OwnsAccess(HeadOf(key))
     /\ accessHandles' = [accessHandles EXCEPT ![a].open = FALSE]
     \* Step 5.1: "Release the lock on file."
     /\ entries' = [entries EXCEPT ![accessHandles[a].entry] = Release(@)]
     \* Step 5.2: "Set lockReleased to true."
-    /\ syncReply' = [syncReply EXCEPT ![Head_.env] = Reply(TRUE, <<>>)]
+    /\ syncReply' = [syncReply EXCEPT ![HeadOf(key).env] = Reply(TRUE, <<>>)]
     /\ UNCHANGED << QueueUnchanged, locators, writables, reads, taskQueues,
                     history, copies >>
 
 \* https://fs.spec.whatwg.org/#dom-filesystemfilehandle-getfile, steps 4.1 to 4.3.
 \* RunTask runs steps 4.3.4 to 4.3.10.
-GetFileSteps ==
+GetFileSteps(key) ==
     \* Step 4.1: locate the entry.
-    LET e == Locate(NameOf(Head_.locator))
+    LET e == Locate(HeadOf(key).key, NameOf(HeadOf(key).locator))
         ok == e # 0
     IN
     \* Step 4.3.2: "NotFoundError" when null. Steps 4.3.5 and 4.3.6: snapshot state and
     \* byte sequence, sent as the entry id and its current version.
-    /\ QueueAStorageTask([Result("got_file", IF ok THEN "none" ELSE "NotFoundError")
+    /\ QueueAStorageTask(key, [Result(key, "got_file", IF ok THEN "none" ELSE "NotFoundError")
                EXCEPT !.entry = e,
                       !.version = IF ok THEN entries[e].version ELSE 0])
     /\ UNCHANGED << QueueUnchanged, locators, entries, writables, accessHandles,
@@ -871,15 +886,17 @@ GetFileSteps ==
 \* parallel" work is separate from the file system queue. The message shares the
 \* channel so that it arrives after the sender's earlier requests. The read
 \* takes a shared lock on the file entry and keeps it until the stream ends.
-GetStreamSteps ==
-    LET canLock == CanTake(Head_.entry, "shared")
+GetStreamSteps(key) ==
+    LET entry == entries[HeadOf(key).entry]
+        matches == entry.present /\ entry.version = HeadOf(key).version
+        canLock == matches /\ CanTake(HeadOf(key).entry, "shared")
     IN
-    /\ reads' = [reads EXCEPT ![Head_.id] =
-          [active |-> TRUE, env |-> Head_.env, entry |-> Head_.entry,
-           version |-> Head_.version, position |-> 0,
+    /\ reads' = [reads EXCEPT ![HeadOf(key).id] =
+          [active |-> TRUE, env |-> HeadOf(key).env, entry |-> HeadOf(key).entry,
+           version |-> HeadOf(key).version, position |-> 0,
            held |-> canLock, failed |-> ~canLock]]
     /\ entries' = IF canLock
-                 THEN [entries EXCEPT ![Head_.entry] = Take(@, "shared")]
+                 THEN [entries EXCEPT ![HeadOf(key).entry] = Take(@, "shared")]
                  ELSE entries
     /\ UNCHANGED << QueueUnchanged, locators, writables, accessHandles,
                     syncReply, taskQueues, history, copies >>
@@ -913,7 +930,7 @@ ReadChunk(s) ==
                  THEN [entries EXCEPT ![r.entry] = Release(@)]
                  ELSE entries
     /\ UNCHANGED << locators, writables, accessHandles, releasedEnvironments, scriptObjects,
-                    syncReply, fileSystemQueue, syncCount, history, copies >>
+                    syncReply, fileSystemQueues, activeOperations, syncCount, history, copies >>
 
 \* The content process cancels a running stream: it drops the reader and
 \* releases the shared lock the reader held on its file entry.
@@ -926,33 +943,44 @@ CancelStream(env, s) ==
                  THEN [entries EXCEPT ![r.entry] = Release(@)]
                  ELSE entries
     /\ UNCHANGED << locators, writables, accessHandles, releasedEnvironments, scriptObjects,
-                    syncReply, fileSystemQueue, taskQueues, syncCount, history, copies >>
+                    syncReply, fileSystemQueues, activeOperations, taskQueues, syncCount, history, copies >>
 
------------------------------------------------------------------------\* The user agent's one file system queue. Steps from an environment that the
-\* net has released are discarded: running them could take a lock that
-\* nothing would release.
-ProcessFileSystemQueueBody(fails) ==
-    CASE Head_.type = "get_directory" -> GetDirectorySteps
-      [] Head_.type = "get_file_handle" -> GetFileHandleSteps
-      [] Head_.type = "remove_entry" -> RemoveEntrySteps
-      [] Head_.type = "create_writable" -> CreateWritableSteps
-      [] Head_.type = "write" -> WriteAChunkSteps
-      [] Head_.type = "close_writable" -> CloseAlgorithmSteps(fails)
-      [] Head_.type = "abort_writable" -> AbortAlgorithmSteps
-      [] Head_.type = "create_access" -> CreateSyncAccessHandleSteps
-      [] Head_.type = "access_read" -> ReadSteps
-      [] Head_.type = "access_write" -> WriteSteps
-      [] Head_.type = "access_close" -> CloseSteps
-      [] Head_.type = "get_file" -> GetFileSteps
-      [] Head_.type = "get_stream" -> GetStreamSteps
+-----------------------------------------------------------------------\* The queue step bodies and the dispatch/completion actions of each storage
+\* key's queue. Steps from an environment that the net has released are
+\* discarded: running them could take a lock that nothing would release.
+ProcessFileSystemQueueBody(key, fails) ==
+    CASE HeadOf(key).type = "get_directory" -> GetDirectorySteps(key)
+      [] HeadOf(key).type = "get_file_handle" -> GetFileHandleSteps(key)
+      [] HeadOf(key).type = "remove_entry" -> RemoveEntrySteps(key)
+      [] HeadOf(key).type = "create_writable" -> CreateWritableSteps(key)
+      [] HeadOf(key).type = "write" -> WriteAChunkSteps(key)
+      [] HeadOf(key).type = "close_writable" -> CloseAlgorithmSteps(key, fails)
+      [] HeadOf(key).type = "abort_writable" -> AbortAlgorithmSteps(key)
+      [] HeadOf(key).type = "create_access" -> CreateSyncAccessHandleSteps(key)
+      [] HeadOf(key).type = "access_read" -> ReadSteps(key)
+      [] HeadOf(key).type = "access_write" -> WriteSteps(key)
+      [] HeadOf(key).type = "access_close" -> CloseSteps(key)
+      [] HeadOf(key).type = "get_file" -> GetFileSteps(key)
+      [] HeadOf(key).type = "get_stream" -> GetStreamSteps(key)
 
-ProcessFileSystemQueue ==
-    /\ fileSystemQueue # <<>>
-    /\ fileSystemQueue' = Tail(fileSystemQueue)
-    /\ IF Head_.env \in releasedEnvironments
-       THEN UNCHANGED << parallelState, scriptObjects, syncReply, taskQueues, syncCount,
-                        history, copies >>
-       ELSE \E fails \in BOOLEAN : ProcessFileSystemQueueBody(fails)
+StartFileSystemOperation(key) ==
+    /\ key \in StorageKeys
+    /\ fileSystemQueues[key] # <<>>
+    /\ ~activeOperations[key]
+    /\ activeOperations' = [activeOperations EXCEPT ![key] = TRUE]
+    /\ UNCHANGED << parallelState, scriptObjects, fileSystemQueues, taskQueues,
+                    syncReply, syncCount, history, copies >>
+
+CompleteFileSystemOperation(key) ==
+    /\ key \in StorageKeys
+    /\ activeOperations[key]
+    /\ fileSystemQueues[key] # <<>>
+    /\ fileSystemQueues' = [fileSystemQueues EXCEPT ![key] = Tail(@)]
+    /\ activeOperations' = [activeOperations EXCEPT ![key] = FALSE]
+    /\ IF HeadOf(key).env \in releasedEnvironments
+       THEN UNCHANGED << parallelState, scriptObjects, syncReply, taskQueues,
+                         syncCount, history, copies >>
+       ELSE \E fails \in BOOLEAN : ProcessFileSystemQueueBody(key, fails)
 
 ------
 (* Tasks and replies on the event loop.                                    *)
@@ -1021,9 +1049,10 @@ RunTask(env) ==
              ELSE fsWritables
        \* A waiting abort() now runs abortAlgorithm step 5.1, also after a failed write.
        \*   https://streams.spec.whatwg.org/#writable-stream-finish-erroring
+       /\ activeOperations' = activeOperations
        /\ IF t.type = "sink_done" /\ fsWritables[t.id].state = "aborting"
           THEN EnqueueToFileSystemQueue([Msg("abort_writable", env) EXCEPT !.id = t.id])
-          ELSE UNCHANGED fileSystemQueue
+          ELSE UNCHANGED << fileSystemQueues >>
        \* get stream steps 3.1.2.1 to 3.1.2.3: enqueue, close or error.
        /\ readableStreams' =
              IF t.type = "stream_chunk"
@@ -1033,8 +1062,8 @@ RunTask(env) ==
              ELSE IF t.type = "stream_error"
              THEN [readableStreams EXCEPT ![t.id].state = "errored"]
              ELSE readableStreams
-    /\ UNCHANGED << parallelState, alive, paused, syncReply, syncCount, history,
-                    copies >>
+    /\ UNCHANGED << parallelState, alive, paused, environmentStorageKeys, syncReply, syncCount,
+                    history, copies >>
 
 \* "Pause" returns: close() step 6, and the return from read() and write().
 \*   https://html.spec.whatwg.org/multipage/webappapis.html#pause
@@ -1043,8 +1072,8 @@ ResumeWorker(env) ==
     /\ paused' = [paused EXCEPT ![env] = FALSE]
     /\ syncReply' = [syncReply EXCEPT ![env] = NoReply]
     /\ UNCHANGED << parallelState, alive, fsDirectoryHandles, fsFileHandles, fsWritables,
-                    fsSyncAccessHandles, blobFiles, readableStreams, promises, fileSystemQueue,
-                    taskQueues, syncCount, history, copies >>
+                    fsSyncAccessHandles, blobFiles, readableStreams, promises, environmentStorageKeys,
+                    fileSystemQueues, activeOperations, taskQueues, syncCount, history, copies >>
 
 -----------------------------------------------------------------------------
 (* Unloading. A process exit unloads each of its environments.             *)
@@ -1061,7 +1090,8 @@ Unload(env) ==
     /\ syncReply' = [syncReply EXCEPT ![env] = NoReply]
     /\ UNCHANGED promises
     /\ UNCHANGED << parallelState, fsDirectoryHandles, fsFileHandles, fsWritables, fsSyncAccessHandles,
-                    blobFiles, readableStreams, fileSystemQueue, syncCount, history, copies >>
+                    blobFiles, readableStreams, environmentStorageKeys, fileSystemQueues, activeOperations,
+                    syncCount, history, copies >>
 
 \* Net learns of the unload, at any later time. It releases the environment's
 \* locks, drops its swap files and stops its readers. The File System Standard has
@@ -1098,7 +1128,7 @@ ReleaseEnvironment(env) ==
           IF reads[s].env = env
           THEN [reads[s] EXCEPT !.active = FALSE, !.held = FALSE]
           ELSE reads[s]]
-    /\ UNCHANGED << locators, scriptObjects, syncReply, fileSystemQueue, taskQueues,
+    /\ UNCHANGED << locators, scriptObjects, syncReply, fileSystemQueues, activeOperations, taskQueues,
                     syncCount, history, copies >>
 
 -----------------------------------------------------------------------------
@@ -1107,14 +1137,16 @@ ReleaseEnvironment(env) ==
 \* environment holds both handles.
 Init ==
     \* Parallel state. With Preopened the root and first file locators exist.
-    LET first == CHOOSE n \in Names : TRUE IN
+    LET first == CHOOSE n \in Names : TRUE
+        firstKey == CHOOSE k \in StorageKeys : TRUE
+    IN
     /\ locators = [l \in LocatorIds |->
-          IF Preopened /\ l = 1 THEN RootLocator
-          ELSE IF Preopened /\ l = 2 THEN ChildLocator(first) ELSE NoLocator]
+          IF Preopened /\ l = 1 THEN RootLocator(firstKey)
+          ELSE IF Preopened /\ l = 2 THEN ChildLocator(firstKey, first) ELSE NoLocator]
     \* An entry, documented at AbsentEntry.
     /\ entries = [e \in EntryIds |->
           IF Preopened /\ e = 1
-          THEN NewEntry(CHOOSE n \in Names : TRUE) ELSE AbsentEntry]
+          THEN NewEntry(firstKey, first) ELSE AbsentEntry]
     /\ history = [e \in EntryIds |->
           IF Preopened /\ e = 1 THEN << <<>> >> ELSE <<>>]
     /\ writables = [w \in WritableIds |-> NoSwap]
@@ -1146,7 +1178,10 @@ Init ==
     /\ promises = [p \in PromiseIds |-> NoPromise]
     /\ paused = [e \in Environments |-> FALSE]
     /\ syncReply = [e \in Environments |-> NoReply]
-    /\ fileSystemQueue = <<>>
+    /\ environmentStorageKeys = [e \in Environments |->
+          IF Preopened THEN firstKey ELSE CHOOSE k \in StorageKeys : TRUE]
+    /\ fileSystemQueues = [k \in StorageKeys |-> <<>>]
+    /\ activeOperations = [k \in StorageKeys |-> FALSE]
     /\ taskQueues = [e \in Environments |-> <<>>]
     /\ syncCount = 0
     /\ copies = {}
@@ -1154,7 +1189,7 @@ Init ==
 \* Any script call by any environment.
 ScriptStep ==
     \E env \in Environments :
-        \/ StorageManagerGetDirectory(env)
+        \/ \E key \in StorageKeys : StorageManagerGetDirectory(env, key)
         \/ \E n \in Names :
               \/ \E flag \in BOOLEAN :
                     FileSystemDirectoryHandleGetFileHandle(env, n, flag)
@@ -1181,7 +1216,8 @@ WriteCopyChunkFor(w) ==
 
 Next ==
     \/ ScriptStep
-    \/ ProcessFileSystemQueue
+    \/ \E key \in StorageKeys :
+          StartFileSystemOperation(key) \/ CompleteFileSystemOperation(key)
     \/ \E s \in StreamIds : ReadChunk(s)
     \/ \E env \in Environments, s \in StreamIds : CancelStream(env, s)
     \/ \E w \in WritableIds : WriteCopyChunkFor(w)
@@ -1192,7 +1228,8 @@ Next ==
 \* Queued steps, reads, tasks, resumption and release eventually happen. Script is
 \* never forced to make a call or to unload.
 Fairness ==
-    /\ WF_vars(ProcessFileSystemQueue)
+    /\ \A key \in StorageKeys : WF_vars(StartFileSystemOperation(key))
+    /\ \A key \in StorageKeys : WF_vars(CompleteFileSystemOperation(key))
     /\ \A s \in StreamIds : WF_vars(ReadChunk(s))
     /\ \A w \in WritableIds : WF_vars(WriteCopyChunkFor(w))
     /\ \A env \in Environments :
@@ -1222,6 +1259,7 @@ TypeOK ==
     /\ \A s \in StreamIds :
           readableStreams[s].state \in {"none", "readable", "closed", "errored"}
     /\ releasedEnvironments \subseteq {e \in Environments : ~alive[e]}
+    /\ \A k \in StorageKeys : activeOperations[k] \in BOOLEAN
 
 \* The holders of an entry's lock.
 SwapsOn(e) == {w \in WritableIds : writables[w].open /\ writables[w].entry = e}
@@ -1249,6 +1287,11 @@ LocksMatchHolders ==
                 /\ SwapsOn(e) = {} /\ CopyHoldersOn(e) = {}
                 /\ ReadsOn(e) = {}
                 /\ Cardinality(AccessesOn(e)) = 1
+
+\* An in-flight operation is the head of a non-empty storage key queue.
+QueuesWellFormed ==
+    \A key \in StorageKeys :
+        activeOperations[key] => fileSystemQueues[key] # <<>> /\ HeadOf(key).type # ""
 
 \* A locked entry stays in its directory.
 LockedEntriesArePresent ==
@@ -1289,19 +1332,21 @@ ErroredStreamHoldsNoLock ==
     \A w \in WritableIds :
         fsWritables[w].state = "errored" =>
             \/ ~writables[w].open
-            \/ \E i \in 1..Len(fileSystemQueue) :
-                  /\ fileSystemQueue[i].type = "abort_writable"
-                  /\ fileSystemQueue[i].id = w
+            \/ \E key \in StorageKeys :
+                  \E i \in 1..Len(fileSystemQueues[key]) :
+                    /\ fileSystemQueues[key][i].type = "abort_writable"
+                    /\ fileSystemQueues[key][i].id = w
 
 \* A paused worker has a reply ready or a request still queued.
 PausedWorkerGetsAReply ==
     \A env \in Environments :
         paused[env] =>
             \/ syncReply[env].ready
-            \/ \E i \in 1..Len(fileSystemQueue) :
-                  /\ fileSystemQueue[i].env = env
-                  /\ fileSystemQueue[i].type \in
-                        {"access_read", "access_write", "access_close"}
+            \/ \E key \in StorageKeys :
+                  \E i \in 1..Len(fileSystemQueues[key]) :
+                    /\ fileSystemQueues[key][i].env = env
+                    /\ fileSystemQueues[key][i].type \in
+                          {"access_read", "access_write", "access_close"}
 
 \* Every locator that script holds was created in parallel.
 HandlesHaveLocators ==

@@ -22,8 +22,9 @@ use uuid::Uuid;
 use verification::TLATracer;
 
 use super::operations::{CursorState, OperationOutcome, SchemaChange};
-use super::pool::{DatabaseJob, DbThreadPool, JobCompletion};
+use super::pool::{DatabaseJob, JobCompletion};
 use super::sqlite;
+use crate::thread_pool::ThreadPool;
 
 const MAX_VERSION: u64 = 9_007_199_254_740_991;
 
@@ -423,7 +424,7 @@ pub(crate) struct IndexedDbManager {
     tracer: TLATracer,
 
     /// Worker threads executing blocking SQLite work.
-    pool: DbThreadPool,
+    pool: ThreadPool<DatabaseJob>,
 
     /// The file system queue, for copying file references on put.
     file_system: Option<FileSystemCopyHandle>,
@@ -445,7 +446,7 @@ impl IndexedDbManager {
         completion_sender: Sender<JobCompletion>,
         file_system: Option<FileSystemCopyHandle>,
     ) -> Self {
-        let pool = DbThreadPool::new(completion_sender);
+        let pool = ThreadPool::new("IndexedDB", "idb-db-worker", completion_sender);
         Self {
             root,
             open_requests: HashMap::new(),

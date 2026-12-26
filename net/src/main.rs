@@ -1,6 +1,7 @@
 pub mod backend;
 mod filesystem;
 mod indexeddb;
+mod thread_pool;
 
 use backend::{Backend, FetchReply, NetworkBackend, NetworkPartitionKey};
 use ipc_messages::content::{

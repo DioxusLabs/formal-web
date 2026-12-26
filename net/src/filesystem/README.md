@@ -1,8 +1,11 @@
 # net/src/filesystem — File System queue
 
 Runs the parallel state of <https://fs.spec.whatwg.org/> on one manager thread
-(`manager.rs`), which is the file system queue: requests arrive in the order
-the content process sent them and are handled one at a time.  Entries are
+(`manager.rs`).  The manager keeps one file system queue per storage key: a
+request stays at the head of its key's queue while its disk work runs on the
+file system's own worker pool instance, and the next request for that key is
+dispatched only when the worker completion arrives.  Different storage keys
+have independent queues and can run their disk work in parallel.  Entries are
 addressed by a net-signed locator (kind, root, path) and by a signed file
 reference (entry id, version).
 
@@ -35,21 +38,21 @@ IPC channel; `flush()` calls `sync_all()`.
 back as one stream chunk task.  A read of a file entry takes a shared lock on
 that entry and holds it until the read finishes, errors, or its environment is
 released.  File copies — both writing a referenced `File` into a writable
-stream and copying a referenced blob for Indexed Database storage — run off the
-queue in bounded chunks while holding shared locks on the source entries.  The
-Indexed Database copy is asynchronous: the put request waits in the manager's
-pending-copy set until the file system manager reports completion.  Indexed
-Database copies are ordered with the content's later file system requests by
-the net main loop's sequence barriers.  A `blob:` URL fetch's referenced bytes
-are read on a `filesystem-blob-read` worker thread; the net main loop keeps the
-fetch pending and routes the reply the worker sends back on the fetch reply
-channel.
+stream and copying a referenced blob for Indexed Database storage — run on the
+file system pool in bounded chunks while their operation holds the key queue.
+The Indexed Database copy is asynchronous: the put request waits in the
+manager's pending-copy set until the file system manager reports completion.
+Indexed Database copies are ordered with the content's later file system
+requests by the net main loop's sequence barriers.  A `blob:` URL fetch's
+referenced bytes are read on the file system pool; the fetch stays pending and
+the reply is sent on the fetch reply channel.
 
 The user agent sends `ReleaseContentProcess` when a content process exits, so
 net releases the locks and jobs of every environment in that process.
-`assert_invariants` checks only the entries a request touched and names the
-`FileSystem.tla` invariants `LocksMatchHolders`, `LockedEntriesArePresent`,
-and `ContentsChangeUnderALock`; closed stream and access records are removed
+`assert_invariants` checks only the entries an operation completion touched and
+names the `FileSystem.tla` invariants `LocksMatchHolders`,
+`LockedEntriesArePresent`, and `ContentsChangeUnderALock`; queue completions
+assert `QueuesWellFormed`, and closed stream and access records are removed
 from the manager maps instead of accumulating.
 
 `FileSystemCopyHandle` is a second handle to the manager's command channel.

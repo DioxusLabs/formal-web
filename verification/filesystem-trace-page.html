@@ -23,6 +23,21 @@ const workerSource = `
 })();
 `;
 
+function runChild() {
+  return new Promise((resolve) => {
+    const handler = (event) => {
+      if (event.data === "child-done" || String(event.data).startsWith("child-error")) {
+        window.removeEventListener("message", handler);
+        resolve(event.data);
+      }
+    };
+    window.addEventListener("message", handler);
+    const frame = document.createElement("iframe");
+    frame.src = new URL("filesystem-trace-child.html", location.href).href;
+    document.body.append(frame);
+  });
+}
+
 function runWorker() {
   return new Promise((resolve) => {
     const worker = new Worker(
@@ -42,6 +57,7 @@ function runWorker() {
 
 async function run() {
   try {
+    const child = runChild();
     const directory = await navigator.storage.getDirectory();
 
     const writeHandle = await directory.getFileHandle("write.txt", { create: true });
@@ -82,6 +98,10 @@ async function run() {
     await cancelReader.cancel();
 
     await directory.removeEntry("reject.txt");
+    const childResult = await child;
+    if (childResult !== "child-done") {
+      throw new Error("child failed: " + childResult);
+    }
     window.fileSystemTraceWorkerResult = await runWorker();
   } catch (error) {
     window.fileSystemTraceError = String(error && error.message ? error.message : error);

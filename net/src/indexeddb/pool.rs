@@ -1,9 +1,7 @@
 //! Blocking SQLite jobs for the parallel side of <https://w3c.github.io/IndexedDB/>.
 
 use std::path::PathBuf;
-use std::thread::JoinHandle;
 
-use crossbeam_channel::{Sender, unbounded};
 use ipc_messages::indexeddb::{
     IdbDatabaseDescription, IdbError, IdbName, IdbOperation, IdbReplyTarget, IdbSource, IdbStateId,
     IdbTransactionDurability, IdbTransactionMode,
@@ -12,6 +10,7 @@ use rusqlite::Connection;
 
 use super::operations::{self, CursorState, OperationOutcome, SchemaChange};
 use super::sqlite;
+use crate::thread_pool::ThreadPoolJob;
 
 /// One blocking SQLite job dispatched to a worker thread.
 pub(crate) enum DatabaseJob {
@@ -178,91 +177,22 @@ pub(crate) enum JobCompletion {
     },
 }
 
-/// The worker pool executing blocking SQLite database jobs.
-///
-/// Dropping the pool closes the job channel, which ends every worker's receive
-/// loop, then joins every worker.
-pub(crate) struct DbThreadPool {
-    /// Channel to the worker threads, or `None` if no worker spawned; taking it
-    /// on drop closes the channel and ends the worker loops.
-    sender: Option<Sender<DatabaseJob>>,
+impl ThreadPoolJob for DatabaseJob {
+    type Completion = JobCompletion;
 
-    /// Worker threads, joined on drop.
-    workers: Vec<JoinHandle<()>>,
-}
-
-impl DbThreadPool {
-    pub(crate) fn new(completion_sender: Sender<JobCompletion>) -> Self {
-        let (sender, receiver) = unbounded::<DatabaseJob>();
-        let worker_count = std::thread::available_parallelism()
-            .map(|count| count.get())
-            .unwrap_or(2)
-            .clamp(2, 8);
-        let mut workers = Vec::with_capacity(worker_count);
-        for index in 0..worker_count {
-            let receiver = receiver.clone();
-            let completion_sender = completion_sender.clone();
-            let worker = std::thread::Builder::new()
-                .name(format!("idb-db-worker-{index}"))
-                .spawn(move || {
-                    // Every worker's loop exits when the channel closes: DbThreadPool::drop
-                    // takes the sender, so receiver.recv() returns Err and the join completes.
-                    while let Ok(job) = receiver.recv() {
-                        let completion = execute_job(job);
-                        if let Err(error) = completion_sender.send(completion) {
-                            log::error!("failed to send IndexedDB job completion: {error}");
-                            break;
-                        }
-                    }
-                });
-            match worker {
-                Ok(handle) => workers.push(handle),
-                Err(error) => {
-                    log::error!("failed to spawn IndexedDB worker thread: {error}");
-                }
+    fn execute(self) -> JobCompletion {
+        let fallback = panic_completion(&self);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute_job_inner(self))) {
+            Ok(completion) => completion,
+            Err(payload) => {
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .map(|message| (*message).to_owned())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| String::from("unknown panic"));
+                log::error!("IndexedDB database worker job panicked: {message}");
+                fallback
             }
-        }
-        Self {
-            sender: Some(sender),
-            workers,
-        }
-    }
-
-    pub(crate) fn submit(&self, job: DatabaseJob) {
-        let Some(sender) = &self.sender else {
-            return;
-        };
-        if let Err(error) = sender.send(job) {
-            log::error!("failed to submit IndexedDB database job: {error}");
-        }
-    }
-}
-
-impl Drop for DbThreadPool {
-    fn drop(&mut self) {
-        // Taking the sender drops the last job-channel sender, so every worker's
-        // receive loop exits before the joins below.
-        self.sender.take();
-        for worker in self.workers.drain(..) {
-            if let Err(error) = worker.join() {
-                log::error!("IndexedDB worker thread panicked: {error:?}");
-            }
-        }
-    }
-}
-
-fn execute_job(job: DatabaseJob) -> JobCompletion {
-    let fallback = panic_completion(&job);
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute_job_inner(job))) {
-        Ok(completion) => completion,
-        Err(payload) => {
-            let message = payload
-                .downcast_ref::<&str>()
-                .map(|message| (*message).to_owned())
-                .or_else(|| payload.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| String::from("unknown panic"));
-            log::error!("IndexedDB database worker job panicked: {message}");
-            fallback
         }
     }
 }

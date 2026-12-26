@@ -17,7 +17,9 @@ VARIABLES
     promises,
     alive,
     paused,
-    fileSystemQueue,
+    environmentStorageKeys,
+    fileSystemQueues,
+    activeOperations,
     taskQueues,
     syncReply,
     syncCount,
@@ -28,12 +30,13 @@ VARIABLES
 vars == <<locators, entries, writables, accessHandles, reads,
           releasedEnvironments, fsDirectoryHandles, fsFileHandles, fsWritables,
           fsSyncAccessHandles, blobFiles, readableStreams, promises, alive,
-          paused, fileSystemQueue, taskQueues, syncReply, syncCount, history,
-          copies, trace_index>>
+          paused, environmentStorageKeys, fileSystemQueues, activeOperations,
+          taskQueues, syncReply, syncCount, history, copies, trace_index>>
 
 Base == INSTANCE FileSystem WITH
     Environments <- TraceEnvironments,
     Workers <- TraceWorkers,
+    StorageKeys <- TraceStorageKeys,
     Names <- TraceNames,
     Values <- TraceValues,
     MaxLength <- TraceMaxLength,
@@ -62,7 +65,9 @@ Base == INSTANCE FileSystem WITH
     promises <- promises,
     alive <- alive,
     paused <- paused,
-    fileSystemQueue <- fileSystemQueue,
+    environmentStorageKeys <- environmentStorageKeys,
+    fileSystemQueues <- fileSystemQueues,
+    activeOperations <- activeOperations,
     taskQueues <- taskQueues,
     syncReply <- syncReply,
     syncCount <- syncCount,
@@ -83,8 +88,9 @@ EventArg(position) == CurrentArgs[position]
 
 Advance == trace_index' = trace_index + 1
 
-HeadMessage ==
-    IF fileSystemQueue = <<>> THEN [type |-> "", env |-> ""] ELSE Head(fileSystemQueue)
+HeadMessageOf(key) ==
+    IF fileSystemQueues[key] = <<>> THEN [type |-> "", env |-> "", key |-> CHOOSE k \in TraceStorageKeys : TRUE]
+    ELSE Head(fileSystemQueues[key])
 
 HandleOf(env, name) ==
     CHOOSE h \in 1..(Cardinality(TraceEnvironments) * Cardinality(TraceNames)) :
@@ -104,7 +110,7 @@ StorageManagerGetDirectoryTrace ==
     /\ trace_index \in 1..TraceLength
     /\ CurrentEvent = "StorageManagerGetDirectory"
     /\ Len(CurrentArgs) = 1
-    /\ Base!StorageManagerGetDirectory(EventArg(1))
+    /\ Base!StorageManagerGetDirectory(EventArg(1), KeyForEnvironment(EventArg(1)))
     /\ Advance
 
 FileSystemDirectoryHandleGetFileHandleTrace ==
@@ -217,79 +223,88 @@ BlobGetStreamTrace ==
        IN Base!BlobGetStream(EventArg(1), f, EventArg(4))
     /\ Advance
 
-ParallelStep(type, fails) ==
+ParallelStep(type, fails, key) ==
     /\ trace_index \in 1..TraceLength
-    /\ fileSystemQueue # <<>>
-    /\ HeadMessage.type = type
-    /\ HeadMessage.env \notin releasedEnvironments
-    /\ fileSystemQueue' = Tail(fileSystemQueue)
-    /\ Base!ProcessFileSystemQueueBody(fails)
+    /\ fileSystemQueues[key] # <<>>
+    /\ activeOperations[key]
+    /\ HeadMessageOf(key).type = type
+    /\ HeadMessageOf(key).env \notin releasedEnvironments
+    /\ fileSystemQueues' = [fileSystemQueues EXCEPT ![key] = Tail(@)]
+    /\ activeOperations' = [activeOperations EXCEPT ![key] = FALSE]
+    /\ Base!ProcessFileSystemQueueBody(key, fails)
+    /\ Advance
+
+StartFileSystemOperationTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "StartFileSystemOperation"
+    /\ Len(CurrentArgs) = 2
+    /\ Base!StartFileSystemOperation(EventArg(2))
     /\ Advance
 
 GetDirectoryStepsTrace ==
     /\ CurrentEvent = "GetDirectorySteps"
-    /\ Len(CurrentArgs) = 1
-    /\ ParallelStep("get_directory", TRUE)
+    /\ Len(CurrentArgs) = 2
+    /\ ParallelStep("get_directory", TRUE, EventArg(2))
 
 GetFileHandleStepsTrace ==
     /\ CurrentEvent = "GetFileHandleSteps"
-    /\ Len(CurrentArgs) = 2
-    /\ ParallelStep("get_file_handle", TRUE)
+    /\ Len(CurrentArgs) = 3
+    /\ ParallelStep("get_file_handle", TRUE, EventArg(3))
 
 RemoveEntryStepsTrace ==
     /\ CurrentEvent = "RemoveEntrySteps"
-    /\ Len(CurrentArgs) = 1
-    /\ ParallelStep("remove_entry", TRUE)
+    /\ Len(CurrentArgs) = 2
+    /\ ParallelStep("remove_entry", TRUE, EventArg(2))
 
 CreateWritableStepsTrace ==
     /\ CurrentEvent = "CreateWritableSteps"
-    /\ Len(CurrentArgs) = 2
-    /\ ParallelStep("create_writable", TRUE)
+    /\ Len(CurrentArgs) = 3
+    /\ ParallelStep("create_writable", TRUE, EventArg(3))
 
 WriteAChunkStepsTrace ==
     /\ CurrentEvent = "WriteAChunkSteps"
-    /\ Len(CurrentArgs) = 1
-    /\ ParallelStep("write", TRUE)
+    /\ Len(CurrentArgs) = 2
+    /\ ParallelStep("write", TRUE, EventArg(2))
 
 CloseAlgorithmStepsTrace ==
     /\ CurrentEvent = "CloseAlgorithmSteps"
-    /\ Len(CurrentArgs) = 2
-    /\ ParallelStep("close_writable", EventArg(2))
+    /\ Len(CurrentArgs) = 3
+    /\ ParallelStep("close_writable", EventArg(2), EventArg(3))
 
 AbortAlgorithmStepsTrace ==
     /\ CurrentEvent = "AbortAlgorithmSteps"
-    /\ Len(CurrentArgs) = 1
-    /\ ParallelStep("abort_writable", TRUE)
+    /\ Len(CurrentArgs) = 2
+    /\ ParallelStep("abort_writable", TRUE, EventArg(2))
 
 CreateSyncAccessHandleStepsTrace ==
     /\ CurrentEvent = "CreateSyncAccessHandleSteps"
-    /\ Len(CurrentArgs) = 2
-    /\ ParallelStep("create_access", TRUE)
+    /\ Len(CurrentArgs) = 3
+    /\ ParallelStep("create_access", TRUE, EventArg(3))
 
 ReadStepsTrace ==
     /\ CurrentEvent = "ReadSteps"
-    /\ Len(CurrentArgs) = 1
-    /\ ParallelStep("access_read", TRUE)
+    /\ Len(CurrentArgs) = 2
+    /\ ParallelStep("access_read", TRUE, EventArg(2))
 
 WriteStepsTrace ==
     /\ CurrentEvent = "WriteSteps"
-    /\ Len(CurrentArgs) = 1
-    /\ ParallelStep("access_write", TRUE)
+    /\ Len(CurrentArgs) = 2
+    /\ ParallelStep("access_write", TRUE, EventArg(2))
 
 CloseStepsTrace ==
     /\ CurrentEvent = "CloseSteps"
-    /\ Len(CurrentArgs) = 1
-    /\ ParallelStep("access_close", TRUE)
+    /\ Len(CurrentArgs) = 2
+    /\ ParallelStep("access_close", TRUE, EventArg(2))
 
 GetFileStepsTrace ==
     /\ CurrentEvent = "GetFileSteps"
-    /\ Len(CurrentArgs) = 1
-    /\ ParallelStep("get_file", TRUE)
+    /\ Len(CurrentArgs) = 2
+    /\ ParallelStep("get_file", TRUE, EventArg(2))
 
 GetStreamStepsTrace ==
     /\ CurrentEvent = "GetStreamSteps"
-    /\ Len(CurrentArgs) = 1
-    /\ ParallelStep("get_stream", TRUE)
+    /\ Len(CurrentArgs) = 2
+    /\ ParallelStep("get_stream", TRUE, EventArg(2))
 
 ReadChunkTrace ==
     /\ trace_index \in 1..TraceLength
@@ -354,6 +369,7 @@ Next ==
     \/ FileSystemSyncAccessHandleCloseTrace
     \/ FileSystemFileHandleGetFileTrace
     \/ BlobGetStreamTrace
+    \/ StartFileSystemOperationTrace
     \/ GetDirectoryStepsTrace
     \/ GetFileHandleStepsTrace
     \/ RemoveEntryStepsTrace
@@ -379,6 +395,7 @@ Spec == Init /\ [][Next]_vars
 
 TypeOK == Base!TypeOK
 LocksMatchHolders == Base!LocksMatchHolders
+QueuesWellFormed == Base!QueuesWellFormed
 LockedEntriesArePresent == Base!LockedEntriesArePresent
 HistoryMatchesContents == Base!HistoryMatchesContents
 ChunksComeFromTheReferencedVersion == Base!ChunksComeFromTheReferencedVersion
