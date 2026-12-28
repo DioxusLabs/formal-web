@@ -8,8 +8,8 @@ use js_engine::{Completion, ExecutionContext, JsTypes};
 
 use crate::dom::{DOMException, Document, Element, Node};
 use crate::html::{
-    HTMLAnchorElement, HTMLElement, HTMLIFrameElement, HTMLImageElement, HTMLInputElement,
-    HTMLMediaElement, HTMLVideoElement,
+    HTMLAnchorElement, HTMLBodyElement, HTMLElement, HTMLIFrameElement, HTMLImageElement,
+    HTMLInputElement, HTMLMediaElement, HTMLVideoElement,
 };
 use crate::js::platform_objects::{
     document_object, object_for_existing_node, queue_detached_candidates,
@@ -196,6 +196,15 @@ impl WebIdlInterface<crate::js::Types> for Node {
 
         // §3.7.7: Regular operations
         def.add_operation(OperationDef {
+            id: "contains",
+            length: 1,
+            method: contains,
+            static_: false,
+            unforgeable: false,
+            promise_type: false,
+            exposed: None,
+        });
+        def.add_operation(OperationDef {
             id: "hasChildNodes",
             length: 0,
             method: has_child_nodes,
@@ -262,6 +271,9 @@ fn try_with_node_ref<R>(
         }
         if let Some(html_element) = data.downcast_ref::<HTMLElement>() {
             return Ok(f(&html_element.element.node));
+        }
+        if let Some(body) = data.downcast_ref::<HTMLBodyElement>() {
+            return Ok(f(&body.html_element.element.node));
         }
         if let Some(html_anchor_element) = data.downcast_ref::<HTMLAnchorElement>() {
             return Ok(f(&html_anchor_element.html_element.element.node));
@@ -574,6 +586,11 @@ fn appendable_node(
                 Rc::clone(&html_element.element.node.document),
                 html_element.element.node.node_id,
             ))
+        } else if let Some(body) = data.downcast_ref::<HTMLBodyElement>() {
+            Some((
+                Rc::clone(&body.html_element.element.node.document),
+                body.html_element.element.node.node_id,
+            ))
         } else if let Some(html_iframe_element) = data.downcast_ref::<HTMLIFrameElement>() {
             Some((
                 Rc::clone(&html_iframe_element.html_element.element.node.document),
@@ -635,6 +652,29 @@ fn remove(
         queue_detached_candidates(&[node_id], ec)?;
     }
     Ok(ec.value_undefined())
+}
+
+fn contains(
+    this: &JsValue,
+    args: &[JsValue],
+    ec: &mut dyn ExecutionContext<crate::js::Types>,
+) -> Completion<JsValue, crate::js::Types> {
+    let other_value = args
+        .first()
+        .cloned()
+        .unwrap_or_else(|| ec.value_undefined());
+    let other = if crate::js::Types::value_is_null(&other_value)
+        || crate::js::Types::value_is_undefined(&other_value)
+    {
+        None
+    } else {
+        Some(appendable_node(&other_value, ec)?)
+    };
+    let result = try_with_node_ref(this, ec, |node| match &other {
+        Some(other) => node.contains(other),
+        None => false,
+    })?;
+    Ok(ec.value_from_bool(result))
 }
 
 fn has_child_nodes(

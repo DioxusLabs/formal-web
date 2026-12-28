@@ -4,6 +4,7 @@ pub(crate) mod dedicated_worker_global_scope;
 pub(crate) mod dom_string_list;
 pub(crate) mod global_event_handlers;
 mod html_anchor_element;
+mod html_body_element;
 mod html_canvas_element;
 mod html_element;
 mod html_iframe_element;

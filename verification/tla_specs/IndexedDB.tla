@@ -199,6 +199,9 @@ HasUpgradeTransaction(conn) ==
 \*   cleanupPending  whether the transaction has a cleanup event loop
 \*                   (#transaction-cleanup-event-loop). That loop is always
 \*                   the event loop of the transaction's connection
+\*   requestCount    the number of requests in script's mirror of the
+\*                   transaction's request list (the list itself is only
+\*                   inspected for emptiness after a request finishes)
 \*   schemaChanges   the schema changes run by this transaction
 \*   oldVersion, oldStores, oldIndexes
 \*                   the database as it was before an upgrade transaction,
@@ -208,7 +211,7 @@ HasUpgradeTransaction(conn) ==
 \* written, and the error cannot be observed through the modelled events.
 NewIdbTransaction(conn, mode, scope, version, stores, indexes, cleanup) ==
     [state |-> "active", connection |-> conn, mode |-> mode, scope |-> scope,
-     cleanupPending |-> cleanup, schemaChanges |-> 0,
+     cleanupPending |-> cleanup, requestCount |-> 0, schemaChanges |-> 0,
      oldVersion |-> version, oldStores |-> stores, oldIndexes |-> indexes]
 
 \* https://w3c.github.io/IndexedDB/#dom-idbfactory-open and
@@ -386,9 +389,12 @@ IDBIndexRename(tx, store, oldName, newName) ==
 \* Step 5, "Run these steps in parallel", begins when the message is received.
 AddToRequestList(req, tx) ==
     /\ idbRequests' = [idbRequests EXCEPT ![req] = Pending(tx)]
+    /\ idbTransactions[tx].requestCount < MaxRequests + 1
+    /\ idbTransactions' = [idbTransactions EXCEPT
+          ![tx].requestCount = @ + 1]
     /\ Send([type |-> "execute_request", id |-> req, transaction |-> tx])
     /\ UNCHANGED << parallelState, idbOpenRequests, idbDatabases,
-                    idbTransactions, promises, taskQueues, dispatchingTasks,
+                    promises, taskQueues, dispatchingTasks,
                     transactionCount >>
 
 \* Step 2: "Assert: transaction's state is active." The guard IsActive(tx)
@@ -482,13 +488,21 @@ HasPendingCleanup(env) ==
 \* has a cleanup event loop. A queued task starts, and a dispatch returns,
 \* only once no transaction of the environment has a cleanup pending. Only an
 \* active transaction is deactivated, because the literal step would also turn
-\* a committing or finished transaction into an inactive one.
+\* a committing or finished transaction into an inactive one. Deactivating a
+\* transaction whose script request mirror is empty runs commit a transaction
+\* step 1, so the script state enters committing instead of stopping at
+\* inactive.
 CleanupATransaction(tx) ==
     LET was_active == TransactionState(tx) = "active" IN
     /\ idbTransactions[tx].cleanupPending
     /\ idbTransactions' = [idbTransactions EXCEPT
           ![tx].cleanupPending = FALSE,
-          ![tx].state = IF @ = "active" THEN "inactive" ELSE @]
+          ![tx].state =
+              IF @ = "active"
+              THEN IF idbTransactions[tx].requestCount = 0
+                   THEN "committing"
+                   ELSE "inactive"
+              ELSE @]
     /\ IF was_active
        THEN parallelQueue' = Append(parallelQueue,
                                     Message("transaction_inactive", tx))
@@ -1451,13 +1465,14 @@ CanCommit(tx) ==
 \* "The implementation must attempt to commit an inactive transaction when
 \* all requests placed against the transaction have completed and their
 \* returned results handled, no new requests have been placed against the
-\* transaction, and the transaction has not been aborted." The action is
-\* enabled whenever that holds. It applies to the upgrade transaction and to
-\* transactions created by IDBDatabase.transaction().
+\* transaction, and the transaction has not been aborted." The script side
+\* already enters committing when its request mirror empties or a cleanup or
+\* upgradeneeded return deactivates a transaction with none pending; this
+\* parallel action records commitRequested and starts the commit job once the
+\* parallel request list is empty and script reported the transaction inactive.
 AutomaticallyCommitATransaction(tx) ==
     /\ transactions[tx].used
     /\ ~transactions[tx].committed /\ ~transactions[tx].aborted
-    /\ TransactionState(tx) = "inactive"
     /\ transactions[tx].started
     /\ transactions[tx].inactive
     /\ ~transactions[tx].jobInFlight
@@ -1761,7 +1776,11 @@ ReturnFromUpgradeNeededHandler(env, task) ==
     /\ \E threw \in (IF active THEN BOOLEAN ELSE {FALSE}) :
          LET inactive == [EventLoopState EXCEPT
                  !.idbTransactions[tx].state =
-                     IF active THEN "inactive" ELSE @,
+                     IF active
+                     THEN IF ~threw /\ idbTransactions[tx].requestCount = 0
+                          THEN "committing"
+                          ELSE "inactive"
+                     ELSE @,
                  !.parallelQueue =
                      IF active /\ threw THEN parallelQueue
                      ELSE IF active
@@ -1803,11 +1822,20 @@ ReturnFromSuccessHandler(env, task) ==
     LET tx == idbRequests[task.id].transaction
         active == TransactionState(tx) = "active"
                  /\ ~transactions[tx].commitRequested
+        remaining == IF idbTransactions[tx].requestCount > 0
+                     THEN idbTransactions[tx].requestCount - 1
+                     ELSE 0
     IN
     /\ \E threw \in (IF active THEN BOOLEAN ELSE {FALSE}) :
          LET inactive == [EventLoopState EXCEPT
                  !.idbTransactions[tx].state =
-                     IF active THEN "inactive" ELSE @,
+                     IF active
+                     THEN IF ~threw /\ remaining = 0
+                          THEN "committing"
+                          ELSE "inactive"
+                     ELSE @,
+                 !.idbTransactions[tx].requestCount =
+                     IF active /\ ~threw THEN remaining ELSE @,
                  !.parallelQueue =
                      IF active /\ ~threw
                      THEN Append(parallelQueue,
@@ -1835,12 +1863,21 @@ ReturnFromErrorHandler(env, task) ==
     LET tx == idbRequests[task.id].transaction
         active == TransactionState(tx) = "active"
                  /\ ~transactions[tx].commitRequested
+        remaining == IF idbTransactions[tx].requestCount > 0
+                     THEN idbTransactions[tx].requestCount - 1
+                     ELSE 0
     IN
     /\ \E threw \in (IF active THEN BOOLEAN ELSE {FALSE}),
           prevented \in BOOLEAN :
          LET inactive == [EventLoopState EXCEPT
                  !.idbTransactions[tx].state =
-                     IF active THEN "inactive" ELSE @,
+                     IF active
+                     THEN IF ~threw /\ prevented /\ remaining = 0
+                          THEN "committing"
+                          ELSE "inactive"
+                     ELSE @,
+                 !.idbTransactions[tx].requestCount =
+                     IF active /\ ~threw /\ prevented THEN remaining ELSE @,
                  !.parallelQueue =
                      IF active /\ ~threw /\ prevented
                      THEN Append(parallelQueue,
@@ -2006,8 +2043,10 @@ TypeOK ==
                  "awaitingClose", "upgrading", "done"}
           /\ idbOpenRequests[open].error \in
                 {"none", "VersionError", "AbortError"}
-    /\ \A tx \in TransactionIds : TransactionState(tx) \in
-          {"none", "active", "inactive", "committing", "finished"}
+    /\ \A tx \in TransactionIds :
+          /\ TransactionState(tx) \in
+                {"none", "active", "inactive", "committing", "finished"}
+          /\ idbTransactions[tx].requestCount \in 0..MaxRequests + 1
     /\ \A p \in PromiseIds :
           promises[p].state \in {"none", "pending", "fulfilled", "rejected"}
 
@@ -2111,11 +2150,25 @@ TransactionsHaveTheSameIdentity ==
             /\ idbTransactions[tx].connection = transactions[tx].connection
             /\ idbTransactions[tx].mode = transactions[tx].mode
 
+RequestEventFinishedInQueue(tx) ==
+    \E message \in Range(parallelQueue) :
+        message.type = "request_event_finished" /\ message.transaction = tx
+
+\* An explicit commit sends the commit message. An automatic commit is
+\* entered by the event loop when the transaction's request list empties and
+\* sends the request_event_finished or transaction_inactive message that lets
+\* the parallel side record commitRequested and start the commit job.
 CommitIsSent ==
     \A tx \in TransactionIds :
         ( /\ TransactionState(tx) = "committing" /\ IsLive(tx)
           /\ ~transactions[tx].commitRequested )
-        => InParallelQueue("commit", tx)
+        => \/ InParallelQueue("commit", tx)
+           \/ /\ idbTransactions[tx].requestCount = 0
+              /\ \/ InParallelQueue("transaction_inactive", tx)
+                 \/ RequestEventFinishedInQueue(tx)
+                 \/ ( /\ transactions[tx].inactive
+                      /\ transactions[tx].requestList = <<>>
+                      /\ transactions[tx].pendingRequests = <<>> )
 
 IsDispatchingCompleteEvent(tx) ==
     \E env \in Environments :

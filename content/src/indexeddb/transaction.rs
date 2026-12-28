@@ -91,6 +91,12 @@ pub(crate) struct IdbTransaction {
     /// Model-local copy of the database's state before an upgrade transaction, restored when the transaction aborts (<https://w3c.github.io/IndexedDB/#abort-a-transaction>).
     #[ignore_trace]
     pub(crate) old_description: Rc<RefCell<Option<IdbDatabaseDescription>>>,
+
+    /// Script-side mirror of the transaction's request list, tracking which
+    /// requests still have events to finish so the transaction enters the
+    /// committing state once the last request finishes.
+    #[ignore_trace]
+    pub(crate) request_list: Rc<RefCell<Vec<u64>>>,
 }
 
 impl IdbTransaction {
@@ -121,6 +127,7 @@ impl IdbTransaction {
             object_stores,
             indexes,
             old_description: Rc::new(RefCell::new(old_description)),
+            request_list: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
@@ -504,12 +511,27 @@ pub(crate) fn cleanup_indexed_database_transactions(ec: &mut dyn ExecutionContex
 }
 
 impl IdbTransaction {
+    /// Records that a request was added to the transaction's request list.
+    pub(crate) fn note_request_sent(&self, request_id: u64) {
+        self.request_list.borrow_mut().push(request_id);
+    }
+
     /// Tells the parallel side that the transaction is inactive and, when an event finished, that its request left the request list.
     pub(crate) fn notify_parallel_transaction_inactive(
         &self,
         request: Option<u64>,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<(), Types> {
+        if let Some(request_id) = request {
+            let mut requests = self.request_list.borrow_mut();
+            if let Some(position) = requests
+                .iter()
+                .position(|candidate| *candidate == request_id)
+            {
+                requests.remove(position);
+            }
+        }
+        let requests_empty = self.request_list.borrow().is_empty();
         let info = realm_idb_info(ec)?;
         send_indexeddb_request(
             ec,
@@ -518,6 +540,14 @@ impl IdbTransaction {
                 transaction: self.id,
                 request,
             },
-        )
+        )?;
+        // Commit a transaction step 1: Set transaction’s state to committing.
+        // Note: The parallel side attempts the automatic commit once the
+        // transaction is inactive with no requests left; mirror that state
+        // here so abort() throws InvalidStateError while it commits.
+        if requests_empty && self.state.get() == TransactionState::Inactive {
+            self.state.set(TransactionState::Committing);
+        }
+        Ok(())
     }
 }

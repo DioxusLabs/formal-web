@@ -200,10 +200,17 @@ Indexed Database algorithm or model action they run; each method records a
 trace event for the specific model action it performs (`AddToConnectionQueue`,
 `CreateTransaction`, `FireVersionChangeEvent`, `ReturnFromSuccessHandler`, and
 so on) rather than a generic queue processing or task-dispatch event.  The
-transaction request list lives on the parallel side: content sends
-`TransactionInactive` when an event finishes or cleanup deactivates a
-transaction, net removes the request from the list, and net starts
-`AutomaticallyCommitATransaction` when the list is empty.  The manager
+transaction request list lives on the parallel side, while script keeps a
+mirror count: `AsynchronouslyExecuteRequest` adds a request, a success or error
+event return removes one, and when the mirror reaches zero the script state
+enters `committing` (commit a transaction step 1), as it also does when cleanup
+or an upgradeneeded return deactivates a transaction with no requests.  Content
+sends `TransactionInactive` or `request_event_finished` when an event finishes
+or cleanup deactivates a transaction, net removes the request from its list,
+and net starts `AutomaticallyCommitATransaction` once that list is empty.
+`CommitIsSent` accepts either an explicit commit message or this automatic
+transition when the script mirror is empty and its notification is in flight
+or the parallel side is ready to auto-commit.  The manager
 dispatches a request's operation to the database worker through
 `DispatchExecuteRequest`, which records the request as in flight once it is at
 the head of the transaction's unprocessed request list, and `ExecuteRequest`

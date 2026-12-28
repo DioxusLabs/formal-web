@@ -496,26 +496,53 @@ fn evaluate_a_key_path_on_a_value(
         // Step 4.3: If hop is false, return failure.
         // Step 4.4: Let value be ! Get(value, identifier).
         // Step 4.5: If value is undefined, return failure.
-        // Note: Blob and File type-specific properties are not available on a serialized record.
-        let value = if identifier == "length" && !matches!(resolved, SerializedRecord::Object(_)) {
-            let length = match resolved {
-                SerializedRecord::Primitive(PrimitiveValue::String(units)) => units.len() as f64,
-                SerializedRecord::Array { length, .. } => *length as f64,
-                SerializedRecord::ArrayBuffer {
-                    data, byte_length, ..
-                } => data.len().min(*byte_length as usize) as f64,
-                _ => return None,
-            };
-            SerializedRecord::Primitive(PrimitiveValue::Number(length))
-        } else {
-            let value = lookup_property(resolved, identifier)?;
-            if matches!(
-                value,
-                SerializedRecord::Primitive(PrimitiveValue::Undefined)
-            ) {
-                return None;
+        // Step 4: For each identifier of identifiers, jump to the appropriate step below:
+        // If value is a Blob and identifier is "size": Let value be a Number equal to value’s size.
+        // If value is a Blob and identifier is "type": Let value be a String equal to value’s type.
+        // If value is a File and identifier is "name": Let value be a String equal to value’s name.
+        // If value is a File and identifier is "lastModified": Let value be a Number equal to value’s lastModified.
+        let value = match (resolved, identifier) {
+            (SerializedRecord::Blob(blob), "size") => {
+                SerializedRecord::Primitive(PrimitiveValue::Number(blob.size() as f64))
             }
-            value
+            (SerializedRecord::Blob(blob), "type") => SerializedRecord::Primitive(
+                PrimitiveValue::String(blob.type_.encode_utf16().collect()),
+            ),
+            (SerializedRecord::File { blob, .. }, "size") => {
+                SerializedRecord::Primitive(PrimitiveValue::Number(blob.size() as f64))
+            }
+            (SerializedRecord::File { blob, .. }, "type") => SerializedRecord::Primitive(
+                PrimitiveValue::String(blob.type_.encode_utf16().collect()),
+            ),
+            (SerializedRecord::File { name, .. }, "name") => {
+                SerializedRecord::Primitive(PrimitiveValue::String(name.encode_utf16().collect()))
+            }
+            (SerializedRecord::File { last_modified, .. }, "lastModified") => {
+                SerializedRecord::Primitive(PrimitiveValue::Number(*last_modified as f64))
+            }
+            _ if identifier == "length" && !matches!(resolved, SerializedRecord::Object(_)) => {
+                let length = match resolved {
+                    SerializedRecord::Primitive(PrimitiveValue::String(units)) => {
+                        units.len() as f64
+                    }
+                    SerializedRecord::Array { length, .. } => *length as f64,
+                    SerializedRecord::ArrayBuffer {
+                        data, byte_length, ..
+                    } => data.len().min(*byte_length as usize) as f64,
+                    _ => return None,
+                };
+                SerializedRecord::Primitive(PrimitiveValue::Number(length))
+            }
+            _ => {
+                let value = lookup_property(resolved, identifier)?;
+                if matches!(
+                    value,
+                    SerializedRecord::Primitive(PrimitiveValue::Undefined)
+                ) {
+                    return None;
+                }
+                value
+            }
         };
         current = value;
     }

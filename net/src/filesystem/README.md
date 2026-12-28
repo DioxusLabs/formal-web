@@ -83,3 +83,17 @@ copied or cloned.
   64 MiB.
 - Directory iteration snapshots the children when an iterator is first used,
   so entries created later during the same iteration are not visited.
+- A blob fetch holds no entry locks: `prepare_blob_fetch` validates each file
+  reference and resolves its path, then the pool job opens and reads that path
+  without taking a shared entry lock, registering a read, or rechecking the
+  snapshot version.  A concurrent removal, closing writable or in-place sync
+  access write can therefore change or remove the bytes mid-fetch, and
+  environment release does not cancel the read.  Keep the referenced entries
+  alive for the fetch by taking shared locks (or copying the bytes into a
+  fetch-owned snapshot) and releasing them on completion, error or release.
+- The network side consults the file manager only for `Request::BlobFetch`,
+  which content sends after resolving a blob URL.  `Request::NavigationFetch`
+  bypasses the blob URL owner and the file manager, so a navigation to a
+  `blob:` URL whose bytes are in memory in content cannot be served; this needs
+  a content lookup plus a lease that keeps the blob alive across the
+  asynchronous fetch.

@@ -127,6 +127,19 @@ pub struct SerializedBlob {
     pub byte_sequence: Vec<SerializedBlobPart>,
 }
 
+impl SerializedBlob {
+    /// Returns the total number of bytes in the blob's byte sequence.
+    pub fn size(&self) -> u64 {
+        self.byte_sequence
+            .iter()
+            .map(|part| match part {
+                SerializedBlobPart::Bytes(bytes) => bytes.len() as u64,
+                SerializedBlobPart::File { length, .. } => *length,
+            })
+            .sum()
+    }
+}
+
 /// <https://webidl.spec.whatwg.org/#idl-DOMException>
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileSystemError {

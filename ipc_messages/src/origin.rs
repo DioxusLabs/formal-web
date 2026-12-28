@@ -34,6 +34,21 @@ impl Origin {
 
     /// <https://url.spec.whatwg.org/#concept-url-origin>
     pub fn from_url(url: &Url) -> Self {
+        if url.scheme() == "blob" {
+            // Note: The blob URL entry is not available here, so the origin
+            // is recovered from the blob URL's serialized path URL.
+            if let Some(path) = url.as_str().strip_prefix("blob:")
+                && let Ok(path_url) = Url::parse(path)
+                && let UrlOrigin::Tuple(scheme, host, _) = path_url.origin()
+            {
+                return Self::Tuple {
+                    scheme,
+                    host: host.to_string(),
+                    port: path_url.port(),
+                };
+            }
+            return Self::opaque();
+        }
         match url.origin() {
             UrlOrigin::Tuple(scheme, host, _) => Self::Tuple {
                 scheme,

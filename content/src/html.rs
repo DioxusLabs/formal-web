@@ -25,6 +25,7 @@ pub(crate) mod event_handler;
 pub(crate) mod event_loop;
 mod global_scope;
 mod html_anchor_element;
+mod html_body_element;
 mod html_dom_tree;
 mod html_element;
 pub(crate) mod html_iframe_element;
@@ -72,6 +73,7 @@ pub(crate) use global_scope::TimerHandler;
 pub(crate) use global_scope::{MediaPipelineRegistry, NewDocumentRegistry, VideoPaintRegistry};
 
 pub use html_anchor_element::HTMLAnchorElement;
+pub use html_body_element::HTMLBodyElement;
 pub(crate) use html_dom_tree::{
     run_dom_post_connection_steps_for_document, run_dom_removing_steps_for_document,
 };

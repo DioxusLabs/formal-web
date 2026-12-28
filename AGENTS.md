@@ -938,6 +938,15 @@ At the end of each task, run the following steps **in order**:
 
 10. **Suggest a commit message** — Every change is delivered with a suggested commit message for it: the response that reports the change ends with one, whether or not the user asked.  Read the current diff first: run `git diff --stat HEAD`, then `git diff HEAD`, and `git status --short` for untracked new files, and write the message from that output alone.  Never write it from memory of the session — the working tree may hold changes the session did not make, and changes it made in an earlier turn may already be committed.  The message is for that diff (the uncommitted changes), not for the session's work; an empty diff has nothing to commit and takes no message.  The message describes what the diff changes and why, and nothing else: no test runs, verification commands or their results, WPT counts, or session narration.  Those are evidence for the session, not part of the change, and a recorded run or count goes stale in history.  Operational test: every line must describe something the diff does — if the line would read the same with the change reverted, cut it.  The message carries no `Signed-off-by` line: git inserts that trailer into the commit itself, so a proposed message that includes one commits it twice.  End the message at its last prose line.
 
+# Repository searches
+
+Avoid large greps.  A search across the whole repository floods the output
+with `vendor/`, `node_modules/`, `target/`, and generated build artifacts.
+Scope every search to the crate or directory you are working in, exclude
+those trees (`rg --glob '!vendor/**' --glob '!node_modules/**' --glob '!target/**'`),
+and cap the output (`--max-count`, `-l`, or `| head`) so a broad pattern cannot
+bury the result you need.
+
 # Forbidden commands
 
 - Do not use Git except for reading history.

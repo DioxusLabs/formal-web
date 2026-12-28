@@ -568,6 +568,7 @@ pub(crate) fn asynchronously_execute_request(
                 operation,
             },
         )?;
+        transaction.note_request_sent(request_id);
         // Step 6: Return request.
         Ok(request)
     })

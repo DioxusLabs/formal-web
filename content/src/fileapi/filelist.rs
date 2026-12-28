@@ -1,6 +1,6 @@
 //! <https://w3c.github.io/FileAPI/#filelist-section>
 
-use js_engine::gc::GcCell;
+use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext};
 
@@ -14,6 +14,12 @@ pub(crate) struct FileList {
 }
 
 impl FileList {
+    pub(crate) fn new(ec: &mut dyn ExecutionContext<Types>) -> Self {
+        Self {
+            entries: gc_cell_new(Vec::new(), ec),
+        }
+    }
+
     /// <https://w3c.github.io/FileAPI/#attributes-filelist>
     pub(crate) fn length(&self, ec: &mut dyn ExecutionContext<Types>) -> usize {
         // length, of type unsigned long, readonly must return the number of

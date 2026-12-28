@@ -2,7 +2,7 @@ use std::{cell::Cell, cell::RefCell, rc::Rc};
 
 use blitz_dom::BaseDocument;
 use blitz_traits::NodeId;
-use html5ever::{LocalName, QualName, ns};
+use html5ever::{LocalName, QualName, local_name, ns};
 use url_crate::Url;
 
 use super::{Element, Node};
@@ -183,6 +183,29 @@ impl Document {
         let mut document = self.node.document.borrow_mut();
         let mut mutator = document.mutate();
         mutator.create_comment_node(data)
+    }
+
+    /// <https://html.spec.whatwg.org/#dom-document-head>
+    pub(crate) fn head(&self) -> Option<NodeId> {
+        // The head attribute, on getting, must return the head element of the document (a head element or null).
+        let html_id = self.document_element()?;
+        let document = self.node.document.borrow();
+        let html = document.get_node(html_id)?;
+        html.children.iter().copied().find(|child_id| {
+            document
+                .get_node(*child_id)
+                .and_then(|child| child.element_data())
+                .is_some_and(|element| {
+                    element.name.ns == ns!(html) && element.name.local == local_name!("head")
+                })
+        })
+    }
+
+    /// <https://dom.spec.whatwg.org/#dom-document-characterset>
+    pub(crate) fn character_set(&self) -> &'static str {
+        // The characterSet, charset, and inputEncoding getter steps are to return this’s encoding’s name.
+        // Note: The HTML parser decodes documents as UTF-8.
+        "UTF-8"
     }
 
     /// <https://html.spec.whatwg.org/#dom-document-body>

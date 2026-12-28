@@ -35,8 +35,19 @@ agent, which reads it through the same net fetch.
 ## Remaining work
 
 - The blob URL store lives on each realm's `GlobalScope`, not in a
-  user-agent-wide store, so revoking a URL from another realm does not remove
-  the creator's entry.
-- `FileList` has no producer: `HTMLInputElement.files` is not implemented.
+  user-agent-wide store, so another realm cannot look up or revoke the
+  creator's entry.
+- A `blob:` navigation fetch (popup, iframe, link, reload) is not resolved
+  through the realm's blob URL store: the user agent hands the navigation to
+  the net backend, which has no blob lookup.  Navigation needs a content-side
+  lookup for the blob URL entry; an in-memory blob's bytes exist only in that
+  content process, so net cannot read them without asking content, and the
+  entry must stay alive for the pending fetch.
+- A referenced blob fetch sends the serialized blob to net, so revoking the
+  blob URL does not cancel the fetch, but the file entries it references are
+  not locked or kept alive during the fetch (see
+  `net/src/filesystem/README.md`, "Remaining work").
+- `HTMLInputElement.files` returns an empty `FileList`; no file-selection
+  flow populates it.
 - `textStream()` pipes through `TextDecoderStream` but the decoder's
   constructor options are not verified by any test.

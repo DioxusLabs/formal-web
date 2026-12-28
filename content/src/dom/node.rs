@@ -169,6 +169,12 @@ impl Node {
     }
 
     /// <https://dom.spec.whatwg.org/#dom-node-haschildnodes>
+    /// <https://dom.spec.whatwg.org/#dom-node-contains>
+    pub(crate) fn contains(&self, other: &Node) -> bool {
+        // The contains(other) method steps are to return true if other is an inclusive descendant of this; otherwise false (including when other is null).
+        Self::is_inclusive_ancestor(self, other)
+    }
+
     pub(crate) fn has_child_nodes(&self) -> bool {
         // Step 1: "Return true if this has children; otherwise false."
         !self.child_node_ids().is_empty()

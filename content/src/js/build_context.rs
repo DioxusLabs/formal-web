@@ -146,10 +146,11 @@ fn setup_realm(
     #[cfg(not(boa_backend))]
     use crate::html::GlobalScope;
     use crate::html::{
-        CanvasRenderingContext2D, DOMStringList, HTMLAnchorElement, HTMLCanvasElement, HTMLElement,
-        HTMLIFrameElement, HTMLImageElement, HTMLInputElement, HTMLMediaElement, HTMLVideoElement,
-        Location, MessageChannel, MessageEvent, MessagePort, Navigator, OffscreenCanvas,
-        OffscreenCanvasRenderingContext2D, PageTransitionEvent, Window, WindowProxy, Worker,
+        CanvasRenderingContext2D, DOMStringList, HTMLAnchorElement, HTMLBodyElement,
+        HTMLCanvasElement, HTMLElement, HTMLIFrameElement, HTMLImageElement, HTMLInputElement,
+        HTMLMediaElement, HTMLVideoElement, Location, MessageChannel, MessageEvent, MessagePort,
+        Navigator, OffscreenCanvas, OffscreenCanvasRenderingContext2D, PageTransitionEvent, Window,
+        WindowProxy, Worker,
     };
     use crate::indexeddb::{
         IdbCursor, IdbCursorWithValue, IdbDatabase, IdbFactory, IdbIndex, IdbKeyRange,
@@ -246,6 +247,7 @@ fn setup_realm(
     reg!(Element);
     reg!(HTMLElement);
     reg!(HTMLAnchorElement);
+    reg!(HTMLBodyElement);
     reg!(HTMLCanvasElement);
     reg!(CanvasRenderingContext2D);
     reg!(HTMLIFrameElement);
@@ -317,6 +319,7 @@ fn setup_realm(
     wire_registry_prototype::<Types, Element, Node>(engine);
     wire_registry_prototype::<Types, HTMLElement, Element>(engine);
     wire_registry_prototype::<Types, HTMLAnchorElement, HTMLElement>(engine);
+    wire_registry_prototype::<Types, HTMLBodyElement, HTMLElement>(engine);
     wire_registry_prototype::<Types, HTMLCanvasElement, HTMLElement>(engine);
     wire_registry_prototype::<Types, HTMLIFrameElement, HTMLElement>(engine);
     wire_registry_prototype::<Types, HTMLImageElement, HTMLElement>(engine);
@@ -353,6 +356,7 @@ fn setup_realm(
     wire_registry_constructor_prototype::<Types, HTMLCanvasElement, HTMLElement>(engine);
     wire_registry_constructor_prototype::<Types, OffscreenCanvas, EventTarget>(engine);
     wire_registry_constructor_prototype::<Types, HTMLAnchorElement, HTMLElement>(engine);
+    wire_registry_constructor_prototype::<Types, HTMLBodyElement, HTMLElement>(engine);
     wire_registry_constructor_prototype::<Types, HTMLIFrameElement, HTMLElement>(engine);
     wire_registry_constructor_prototype::<Types, HTMLImageElement, HTMLElement>(engine);
     wire_registry_constructor_prototype::<Types, HTMLMediaElement, HTMLElement>(engine);

@@ -8,9 +8,9 @@ use crate::dom::{
 };
 use crate::fileapi::FileReader;
 use crate::html::{
-    CanvasRenderingContext2D, DedicatedWorkerGlobalScope, HTMLAnchorElement, HTMLCanvasElement,
-    HTMLElement, HTMLIFrameElement, HTMLImageElement, HTMLInputElement, HTMLMediaElement,
-    HTMLVideoElement, MessageEvent, MessagePort, OffscreenCanvas,
+    CanvasRenderingContext2D, DedicatedWorkerGlobalScope, HTMLAnchorElement, HTMLBodyElement,
+    HTMLCanvasElement, HTMLElement, HTMLIFrameElement, HTMLImageElement, HTMLInputElement,
+    HTMLMediaElement, HTMLVideoElement, MessageEvent, MessagePort, OffscreenCanvas,
     OffscreenCanvasRenderingContext2D, PageTransitionEvent, Window, Worker, WorkerGlobalScope,
 };
 use crate::indexeddb::{
@@ -81,6 +81,11 @@ fn with_platform_event_target_mut<R>(
         HTMLElement,
         html_element,
         html_element.element.node.event_target
+    );
+    target!(
+        HTMLBodyElement,
+        body,
+        body.html_element.element.node.event_target
     );
     target!(
         HTMLAnchorElement,
@@ -161,6 +166,11 @@ fn with_platform_reflector_slot_mut<R>(
         HTMLElement,
         html_element,
         html_element.element.node.event_target
+    );
+    slot!(
+        HTMLBodyElement,
+        body,
+        body.html_element.element.node.event_target
     );
     slot!(
         HTMLAnchorElement,
@@ -422,6 +432,8 @@ pub(crate) fn event_target_from_js_object(
             Some(element.node.event_target.clone())
         } else if let Some(html_element) = data.downcast_ref::<HTMLElement>() {
             Some(html_element.element.node.event_target.clone())
+        } else if let Some(body) = data.downcast_ref::<HTMLBodyElement>() {
+            Some(body.html_element.element.node.event_target.clone())
         } else if let Some(anchor) = data.downcast_ref::<HTMLAnchorElement>() {
             Some(anchor.html_element.element.node.event_target.clone())
         } else if let Some(canvas) = data.downcast_ref::<HTMLCanvasElement>() {

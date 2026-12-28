@@ -9,8 +9,8 @@ use html5ever::{local_name, ns};
 use crate::dom::{Document, Element, EventPathItem, Node};
 use crate::html::{
     ActivationBehavior, DedicatedWorkerGlobalScope, GlobalScope, HTMLAnchorElement,
-    HTMLCanvasElement, HTMLElement, HTMLIFrameElement, HTMLImageElement, HTMLInputElement,
-    HTMLMediaElement, HTMLVideoElement, Window, WorkerGlobalScope,
+    HTMLBodyElement, HTMLCanvasElement, HTMLElement, HTMLIFrameElement, HTMLImageElement,
+    HTMLInputElement, HTMLMediaElement, HTMLVideoElement, Window, WorkerGlobalScope,
 };
 use crate::js::downcast::event_target_from_js_object;
 use crate::webidl::bindings::create_interface_instance;
@@ -418,6 +418,8 @@ fn element_object_from_document(
                     6_u8
                 } else if element.name.local == local_name!("img") {
                     7_u8
+                } else if element.name.local == local_name!("body") {
+                    8_u8
                 } else {
                     1_u8
                 }
@@ -452,6 +454,10 @@ fn element_object_from_document(
             HTMLAnchorElement::new(document, node_id, ec),
             ec,
         ),
+        8 => create_interface_instance::<crate::js::Types, HTMLBodyElement>(
+            HTMLBodyElement::new(document, node_id, ec),
+            ec,
+        ),
         1 => create_interface_instance::<crate::js::Types, HTMLElement>(
             HTMLElement::new(document, node_id, ec),
             ec,
@@ -480,6 +486,11 @@ pub(crate) fn build_path_from_target_js_object(
             Some((
                 html_element.element.node.node_id,
                 html_element.element.node.document.clone(),
+            ))
+        } else if let Some(body) = data.downcast_ref::<HTMLBodyElement>() {
+            Some((
+                body.html_element.element.node.node_id,
+                body.html_element.element.node.document.clone(),
             ))
         } else if let Some(anchor) = data.downcast_ref::<HTMLAnchorElement>() {
             Some((

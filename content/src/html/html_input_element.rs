@@ -4,6 +4,7 @@ use blitz_dom::BaseDocument;
 use blitz_traits::NodeId;
 use style_dom::ElementState;
 
+use crate::fileapi::FileList;
 use crate::html::HTMLElement;
 use crate::js::Types;
 use js_engine::{ExecutionContext, gc_struct};
@@ -13,6 +14,9 @@ use js_engine::{ExecutionContext, gc_struct};
 pub struct HTMLInputElement {
     /// <https://html.spec.whatwg.org/#htmlelement>
     pub html_element: HTMLElement,
+
+    /// <https://html.spec.whatwg.org/#dom-input-files>
+    pub(crate) files: FileList,
 }
 
 impl HTMLInputElement {
@@ -23,6 +27,18 @@ impl HTMLInputElement {
     ) -> Self {
         Self {
             html_element: HTMLElement::new(document, node_id, ec),
+            files: FileList::new(ec),
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/#dom-input-files>
+    pub(crate) fn files(&self) -> Option<FileList> {
+        // On getting, if the IDL attribute applies, it must return a FileList object that represents the current selected files. The same object must be returned until the list of selected files changes. If the IDL attribute does not apply, then it must instead return null.
+        // Note: The IDL attribute applies only in the File Upload state (type="file").
+        if self.type_() == "file" {
+            Some(self.files.clone())
+        } else {
+            None
         }
     }
 
