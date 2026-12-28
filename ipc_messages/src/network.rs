@@ -1,5 +1,6 @@
 use crate::content::{Command, DocumentFetchId, EventLoopId, FetchRequest, FetchResponse};
 use crate::filesystem::{FileSystemRequest, SerializedBlob};
+use crate::safe_passing_of_structured_data::SerializedRecord;
 use ipc::IpcSender;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -78,6 +79,16 @@ pub enum Request {
     /// An Indexed Database request: every database operation runs in the
     /// network process.
     IndexedDb(crate::indexeddb::IndexedDbRequest),
+    /// Copies an Indexed Database record's referenced file bytes on the file
+    /// system queue before the record's execute request runs; `factory` and
+    /// `request` identify the execute request the copied record belongs to.
+    CopyIdbRecord {
+        content_process: Uuid,
+        storage_key: String,
+        factory: Uuid,
+        request: u64,
+        record: SerializedRecord,
+    },
     /// A File System or File API request: entries, locks and file bytes live in
     /// the network process.
     FileSystem(FileSystemRequest),

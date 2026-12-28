@@ -25,7 +25,7 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 | `IndexedDB` | content `IDBFactoryOpen`/`IDBFactoryDeleteDatabase`/`IDBFactoryDatabases`/`IDBDatabaseTransaction`/`IDBDatabaseClose`/`IDBDatabaseCreateObjectStore`/`IDBDatabaseDeleteObjectStore`/`IDBObjectStoreCreateIndex`/`IDBObjectStoreDeleteIndex`/`IDBTransactionCommit`/`IDBTransactionAbort`/`AsynchronouslyExecuteRequest`/`AsynchronouslyExecuteRequestAgain`, net `AddToConnectionQueue`/`CreateTransaction`/`UpdateParallelStoreAndIndexSets`/`AddToParallelRequestList`/`DispatchExecuteRequest`/`BeginCommitATransaction`/`AbortATransaction`/`RecordTransactionCommitted`/`SetClosePendingFlag`/`RecordDispatchedVersionChangeEvent`/`SnapshotTheSetOfDatabases`/`DescribeDatabase`/`CompleteDescribeDatabase`/`OpenADatabaseConnection`/`DeleteADatabase`/`WaitForAllEventsToBeFired`/`UpgradeADatabase`/`ExecuteRequest`/`StartATransaction`/`WriteOutstandingChanges`/`WaitForUpgradeTransactionToFinish`/`FinishDeletingADatabase`/`CloseADatabaseConnection`/`ForceCloseADatabaseConnection`/`RequestEventFinished`/`TransactionInactive`/`AutomaticallyCommitATransaction`, content `FireUpgradeNeededEvent`/`FireEventAtOpenRequest`/`FireVersionChangeEvent`/`FireASuccessEvent`/`FireAnErrorEvent`/`FireAbortErrorAtRequest`/`AbortTransactionSteps`/`FireCompleteEvent`/`FireAbortEvent`/`FireCloseEvent`/`SettlePromise`/`ReturnFromUpgradeNeededHandler`/`ReturnFromVersionChangeHandler`/`ReturnFromSuccessHandler`/`ReturnFromErrorHandler`/`ReturnFromCompleteHandler`/`ReturnFromAbortHandler`/`ReturnFromOtherHandler`/`CleanupATransaction` | the Indexed Database state machine from `IndexedDB.tla` (the design document's model): connection queues, open/upgrade/blocking waits, upgrade transactions, request execution and transaction commit, with transaction ids aliased from the implementation's ids to the model's creation sequence |
 | `MessagePort` | content `NewChannel`/`PostMessage`/`ReceiveMessage`/`Transfer`/`TransferReceive`, UA `RouteMessage`, content `RunTask` (the last two are the implementation-level routing/task events, skipped by the coarse trace consumer) | the cross-process port workflow mapped to the HTML spec's channel messaging steps: channel creation, the FIFO port message queue ordering (each `ReceiveMessage` pop is checked against the abstract queue head), and the transfer/transfer-receive transitions |
 | `FileSystem` | content `StorageManagerGetDirectory`/`FileSystemDirectoryHandleGetFileHandle`/`FileSystemDirectoryHandleRemoveEntry`/`FileSystemFileHandleCreateWritable`/`WriteAChunkWithBufferSource`/`WriteAChunkWithFile`/`CloseAlgorithm`/`WriteAChunkRejectedInScript`/`WritableStreamAbort`/`FileSystemFileHandleCreateSyncAccessHandle`/`FileSystemSyncAccessHandleRead`/`FileSystemSyncAccessHandleWrite`/`FileSystemSyncAccessHandleClose`/`FileSystemFileHandleGetFile`/`BlobGetStream`/`RunTask`/`ResumeWorker`/`Unload`, net `StartFileSystemOperation`/`GetDirectorySteps`/`GetFileHandleSteps`/`RemoveEntrySteps`/`CreateWritableSteps`/`WriteAChunkSteps`/`WriteCopyChunk`/`CloseAlgorithmSteps`/`AbortAlgorithmSteps`/`CreateSyncAccessHandleSteps`/`ReadSteps`/`WriteSteps`/`CloseSteps`/`GetFileSteps`/`GetStreamSteps`/`ReadChunk`/`ReleaseEnvironment` | the File System Standard state machine from `FileSystem.tla`: per-storage-key file system queues and worker-pool operation dispatch/completion, locators, entries and locks, writable streams, sync access handles, get stream reads, script/parallel task queues and worker resumption, in a window, a child frame on a second storage key, and a dedicated worker |
-| `FileSystemBarrier` | net `BarrierBegin`/`RequestBlocked`/`RequestEnqueued`/`CopyRecordEnqueued`/`BarrierReleased`/`BlockedRequestEnqueued` | the net main loop's sequence barriers from `FileSystemBarrier.tla`: a file system request with a sequence larger than a pending barrier waits until that barrier is released, a copied IndexedDB record is enqueued before any request the barrier blocked, and blocked requests drain in arrival order |
+| `FileSystemCopy` | net `CopyEnqueued`/`FileSystemRequestEnqueued`/`CopyStarted`/`FileSystemRequestStarted`/`ExecuteRequested`/`ExecuteRequestDropped`/`CopyDelivered`/`ExecuteRequestDispatched`/`CopyRequestAbandoned` | the content-ordered Indexed Database file copy from `FileSystemCopy.tla`: content sends the copy before the execute request, the file system queue orders the copy before later file system requests, and the Indexed Database manager pairs the copy result with the execute request in either arrival order |
 
 ### Navigation scope
 
@@ -428,28 +428,54 @@ a child frame on its own file URL with a second storage key, and a data-URL
 dedicated worker that creates a sync access handle and runs write, read and
 close.
 
-### FileSystemBarrier scope
+### FileSystemCopy scope
 
-`FileSystemBarrier.tla` models the sequence barriers that the net main loop
-uses to order an IndexedDB record's file copy against later file system
-requests.  The file system manager emits the trace events from its manager
-thread: `BarrierBegin` when `ManagerCommand::Barrier` adds a sequence,
-`RequestBlocked` or `RequestEnqueued` when a file system request arrives,
-`CopyRecordEnqueued` when a copy is enqueued for a barrier, `BarrierReleased`
-when a barrier is released without a copy, and `BlockedRequestEnqueued` for
-each parked request that becomes unblocked.  The model keeps the pending
-barrier set, the parked request sequence, the request arrival set and the
-enqueued-operation sequence; its invariants check that no request is
-enqueued behind a smaller pending barrier, that every arrived request is
-either parked or enqueued, and that a copied record precedes every enqueued
-request whose sequence is larger than its barrier.
+`FileSystemCopy.tla` models content-issued Indexed Database record copies:
+content sends the copy before the execute request, the copy joins the file
+system queue at content's position, and the Indexed Database manager pairs the
+copy result with the execute request whichever arrives first.
+`net/src/filesystem/README.md` ("Content-ordered Indexed Database copies")
+explains why this ordering is needed.  Two manager threads emit the trace
+events.  The file system manager emits `CopyEnqueued` and
+`FileSystemRequestEnqueued` when commands reach its channel,
+`CopyStarted` and `FileSystemRequestStarted` when the operation at the head of
+the storage key queue starts.  The Indexed Database manager emits
+`ExecuteRequested` or `ExecuteRequestDropped` when a copy-backed execute
+request arrives, `CopyDelivered` when a copy result arrives, and
+`ExecuteRequestDispatched` or `CopyRequestAbandoned` when a copy-backed request
+is dispatched or its transaction cleans it up before dispatch.
 
-`verification/filesystem-barrier-trace-page.html` creates a file, stores a
-plain record without a copy, then stores a large plain record followed in the
-same task by a record containing the file and a file system request.  The
-large record keeps the IndexedDB manager busy while the later file system
-request reaches the file system manager, so the trace records a blocked
-request released after the copy is enqueued.
+The model separates the two event streams: `lastFsSequence` and
+`lastIdbSequence` enforce increasing main-loop sequence numbers within the file
+system and Indexed Database manager respectively, and the two streams can
+interleave in the trace in any order the manager threads produce.  The file
+system events carry the storage key, aliased to a small id by the trace
+renderer, and `fsQueues[key]` models each storage key's own queue.
+`ExecuteRequested` and `ExecuteRequestDropped` require the copy sequence to be
+smaller when the copy is already known, and `CopyStarted`/`FileSystemRequestStarted`
+only apply to the head of their key's queue, so a later file system request
+that started before the copy enables no transition.  `CopyDelivered` requires
+the copy to have started and can only resolve a waiting request, park its
+result for an execute request not yet arrived, or discard it for a dropped
+request.
+
+`ParkedResultsAreUnpaired` keeps `parkedRequests` disjoint from
+`executeRequested` and `dropped`, and `waiting` disjoint from `dropped`;
+`ArrivedRequestsAccounted` requires every copy-backed execute request to be
+waiting, resolved, executed or dropped; `CopyStartedInQueueOrder` requires
+started copies to have been enqueued and delivered results to belong to started
+copies; and `CopyBeforeLaterFileSystemRequests` requires a copy's sequence to be
+smaller than its execute request's sequence and than every file system request
+issued after that execute request.  The version check that fails a stale
+`FileReference` with `NotReadableError` is not part of this model.
+
+`verification/filesystem-copy-trace-page.html` creates a file, stores a plain
+record, then stores a large plain record followed in the same task by a record
+containing the file and a file system request.  The trace records the copy
+enqueued ahead of the later file system request and delivered to the Indexed
+Database manager, and the put's execute request pairing with the result in
+whichever order the two managers produce.  The later request creates
+`after.txt`, so the copy's version check succeeds.
 
 ### Adding a spec
 

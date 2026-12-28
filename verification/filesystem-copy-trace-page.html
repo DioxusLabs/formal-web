@@ -1,14 +1,14 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>File System barrier trace</title>
+<title>File System copy trace</title>
 <base href="https://example.com/">
 <script>
 async function run() {
   try {
     const directory = await navigator.storage.getDirectory();
-    const handle = await directory.getFileHandle("barrier.txt", { create: true });
+    const handle = await directory.getFileHandle("copy.txt", { create: true });
     const writable = await handle.createWritable();
-    await writable.write("barrier payload");
+    await writable.write("copy payload");
     await writable.close();
     const file = await handle.getFile();
 
@@ -46,7 +46,7 @@ async function run() {
     await after;
     db.close();
   } catch (error) {
-    window.fileSystemBarrierTraceError = String(
+    window.fileSystemCopyTraceError = String(
       error && error.message ? error.message : error
     );
   }

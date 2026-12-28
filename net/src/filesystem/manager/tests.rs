@@ -11,6 +11,7 @@ use ipc_messages::filesystem::{
     FileSystemError, FileSystemHandleKind, FileSystemId, FileSystemReplyTarget, FileSystemRequest,
     FileSystemTask, FileSystemWriteChunk, FileSystemWriteData, SerializedBlob, SerializedBlobPart,
 };
+use ipc_messages::indexeddb::IdbStateId;
 use ipc_messages::safe_passing_of_structured_data::SerializedRecord;
 use uuid::Uuid;
 
@@ -138,18 +139,21 @@ fn foreign_write_chunk_leaves_stream_untouched() {
         document_id: DocumentId::new(),
     };
     let attacker_call = FileSystemId::new(attacker, 1);
-    manager.enqueue_request(FileSystemRequest::WriteChunk {
-        reply,
-        call: attacker_call,
-        content_process: attacker,
-        env: attacker_env,
-        storage_key: storage_key.clone(),
-        stream_id: owner_stream_id,
-        chunk: FileSystemWriteChunk::Write {
-            data: FileSystemWriteData::Bytes(SharedBytes::from_vec(b"attacker bytes".to_vec())),
-            position: None,
+    manager.enqueue_request(
+        FileSystemRequest::WriteChunk {
+            reply,
+            call: attacker_call,
+            content_process: attacker,
+            env: attacker_env,
+            storage_key: storage_key.clone(),
+            stream_id: owner_stream_id,
+            chunk: FileSystemWriteChunk::Write {
+                data: FileSystemWriteData::Bytes(SharedBytes::from_vec(b"attacker bytes".to_vec())),
+                position: None,
+            },
         },
-    });
+        0,
+    );
 
     assert_eq!(
         fs::read(&swap_path).expect("swap file remains readable"),
@@ -262,17 +266,20 @@ fn write_chunk_owned_error_still_drops_owned_stream() {
         document_id: DocumentId::new(),
     };
     let call = FileSystemId::new(owner, 2);
-    manager.enqueue_request(FileSystemRequest::WriteChunk {
-        reply,
-        call,
-        content_process: owner,
-        env: owner_env,
-        storage_key: storage_key.clone(),
-        stream_id: owner_stream_id,
-        chunk: FileSystemWriteChunk::Truncate {
-            size: super::MAX_FILE_SIZE + 1,
+    manager.enqueue_request(
+        FileSystemRequest::WriteChunk {
+            reply,
+            call,
+            content_process: owner,
+            env: owner_env,
+            storage_key: storage_key.clone(),
+            stream_id: owner_stream_id,
+            chunk: FileSystemWriteChunk::Truncate {
+                size: super::MAX_FILE_SIZE + 1,
+            },
         },
-    });
+        0,
+    );
     let completion = completion_receiver
         .recv()
         .expect("worker completion arrives");
@@ -312,12 +319,15 @@ fn repeated_file_blob_exceeding_limit_is_rejected_before_read() {
     };
     let (reply_sender, reply_receiver) =
         ipc::channel::<Result<SharedBytes, FileSystemError>>().expect("create reply channel");
-    manager.enqueue_request(FileSystemRequest::ReadBlobSync {
-        reply: reply_sender,
-        content_process,
-        storage_key,
-        blob,
-    });
+    manager.enqueue_request(
+        FileSystemRequest::ReadBlobSync {
+            reply: reply_sender,
+            content_process,
+            storage_key,
+            blob,
+        },
+        0,
+    );
     let mut handled = 0;
     let response = loop {
         match reply_receiver.try_recv() {
@@ -363,17 +373,18 @@ fn copy_record_exceeding_limit_is_rejected_before_read() {
         byte_sequence: vec![part; 65],
     });
     let (reply_sender, reply_receiver) = unbounded();
+    let key = IdbStateId::new(Uuid::new_v4(), 11);
     manager.enqueue_operation(
         storage_key.clone(),
         FileSystemOperation::CopyRecord(CopyRecordRequest {
+            key,
             content_process,
-            copy_id: 11,
             record,
             reply: reply_sender,
         }),
     );
     let mut handled = 0;
-    let (copy_id, result) = loop {
+    let (completed_key, result) = loop {
         match reply_receiver.try_recv() {
             Ok(completion) => break completion,
             Err(TryRecvError::Empty) => {
@@ -387,7 +398,7 @@ fn copy_record_exceeding_limit_is_rejected_before_read() {
             Err(TryRecvError::Disconnected) => panic!("copy reply channel closed"),
         }
     };
-    assert_eq!(copy_id, 11);
+    assert_eq!(completed_key, key);
     let error = result.expect_err("the oversized record is rejected");
     assert_eq!(error.name, "QuotaExceededError");
     assert_eq!(handled, 1, "only the metadata inspection job runs");
@@ -430,22 +441,28 @@ fn mixed_blob_with_large_buffer_streams_every_chunk() {
         content_command_sender: reply_sender,
         document_id: DocumentId::new(),
     };
-    manager.enqueue_request(FileSystemRequest::GetStream {
-        reply,
-        content_process,
-        env,
-        storage_key: storage_key.clone(),
-        stream_id,
-        blob,
-    });
+    manager.enqueue_request(
+        FileSystemRequest::GetStream {
+            reply,
+            content_process,
+            env,
+            storage_key: storage_key.clone(),
+            stream_id,
+            blob,
+        },
+        0,
+    );
     let total_length = file_bytes.len() + buffer_bytes.len();
     let chunk_count = total_length.div_ceil(STREAM_CHUNK_SIZE);
     for _ in 0..chunk_count {
-        manager.enqueue_request(FileSystemRequest::ReadStreamChunk {
-            content_process,
-            env,
-            stream_id,
-        });
+        manager.enqueue_request(
+            FileSystemRequest::ReadStreamChunk {
+                content_process,
+                env,
+                stream_id,
+            },
+            0,
+        );
     }
     let mut collected = Vec::new();
     let mut closed = false;
@@ -529,19 +546,25 @@ fn cancel_immediately_after_stream_releases_pending_read() {
         content_command_sender: reply_sender,
         document_id: DocumentId::new(),
     };
-    manager.enqueue_request(FileSystemRequest::GetStream {
-        reply,
-        content_process,
-        env,
-        storage_key,
-        stream_id,
-        blob,
-    });
-    manager.enqueue_request(FileSystemRequest::CancelStream {
-        content_process,
-        env,
-        stream_id,
-    });
+    manager.enqueue_request(
+        FileSystemRequest::GetStream {
+            reply,
+            content_process,
+            env,
+            storage_key,
+            stream_id,
+            blob,
+        },
+        0,
+    );
+    manager.enqueue_request(
+        FileSystemRequest::CancelStream {
+            content_process,
+            env,
+            stream_id,
+        },
+        0,
+    );
     let completion = completion_receiver
         .recv_timeout(Duration::from_secs(5))
         .expect("inspection completion arrives");

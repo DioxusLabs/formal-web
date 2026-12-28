@@ -247,9 +247,10 @@ navigate "verification/filesystem-trace-page.html"
 settle 40
 
 # A page that puts a file-referenced record into IndexedDB while a later file
-# system request arrives, so the sequence barrier blocks the request until the
-# file copy is enqueued, then releases it.
-navigate "verification/filesystem-barrier-trace-page.html"
+# system request arrives, so the content-issued file copy is ordered on the
+# file system queue ahead of the later request and paired with the execute
+# request.
+navigate "verification/filesystem-copy-trace-page.html"
 settle 30
 
 webdriver_request DELETE "/session/${SESSION_ID}" >/dev/null

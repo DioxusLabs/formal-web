@@ -74,7 +74,8 @@ impl SignedLocator {
 ///
 /// A signed reference to one version of a file entry.  Content keeps the
 /// reference in a File's parts; net checks the signature and the version
-/// before reading or copying the referenced bytes.
+/// before reading or copying the referenced bytes, and fails the read or copy
+/// with `NotReadableError` when the entry no longer matches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileReference {
     pub entry: u64,

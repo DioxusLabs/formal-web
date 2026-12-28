@@ -1,6 +1,6 @@
 //! <https://fs.spec.whatwg.org/>
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::panic::Location;
@@ -18,6 +18,7 @@ use ipc_messages::filesystem::{
     FileSystemRequest, FileSystemSyncReply, FileSystemTask, FileSystemTaskValue, Locator,
     SerializedBlob, SignedLocator,
 };
+use ipc_messages::indexeddb::IdbStateId;
 use ipc_messages::safe_passing_of_structured_data::SerializedRecord;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -93,11 +94,6 @@ struct IteratorState {
     remaining: Vec<u64>,
 }
 
-struct PendingFileRequest {
-    request: FileSystemRequest,
-    sequence: u64,
-}
-
 pub(crate) struct BlobFetchRequest {
     pub(crate) request_id: Uuid,
     pub(crate) content_process: Uuid,
@@ -108,11 +104,11 @@ pub(crate) struct BlobFetchRequest {
     pub(crate) reply: FetchReplySender,
 }
 
-pub(crate) type CopyCompletion = (u64, Result<SerializedRecord, FileSystemError>);
+pub(crate) type CopyCompletion = (IdbStateId, Result<SerializedRecord, FileSystemError>);
 
 struct CopyRecordRequest {
+    key: IdbStateId,
     content_process: Uuid,
-    copy_id: u64,
     record: SerializedRecord,
     reply: Sender<CopyCompletion>,
 }
@@ -121,7 +117,10 @@ enum FileSystemOperation {
     LoadStorageKey {
         storage_key: String,
     },
-    Request(FileSystemRequest),
+    Request {
+        request: FileSystemRequest,
+        sequence: u64,
+    },
     BlobFetch(BlobFetchRequest),
     CopyRecord(CopyRecordRequest),
     ReleaseEnvironmentForStorageKey {
@@ -159,7 +158,7 @@ enum ReferencedReadRequest {
         plan: BlobReadPlan,
     },
     CopyRecord {
-        copy_id: u64,
+        key: IdbStateId,
         reply: Sender<CopyCompletion>,
         content_process: Uuid,
         plan: CopyRecordPlan,
@@ -306,20 +305,19 @@ pub(crate) enum ManagerCommand {
         request: FileSystemRequest,
         sequence: u64,
     },
-    Barrier(u64),
-    ReleaseBarrier(u64),
     RegisterContentProcess(Uuid),
     AuthorizeStorageKey {
         content_process: Uuid,
         storage_key: String,
     },
-    /// Copies a record's file-referenced byte-sequence parts for IndexedDB
-    /// storage; the result is delivered on `reply`.
+    /// Copies a record's file-referenced byte-sequence parts for Indexed Database
+    /// storage; the result is delivered on `reply` keyed by the execute request
+    /// the copied record belongs to.
     CopyRecordForStorage {
         sequence: u64,
+        key: IdbStateId,
         content_process: Uuid,
         storage_key: String,
-        copy_id: u64,
         record: SerializedRecord,
         reply: Sender<CopyCompletion>,
     },
@@ -342,41 +340,36 @@ pub(crate) struct FileSystemCopyHandle {
 }
 
 impl FileSystemCopyHandle {
+    /// Sends a record copy to the file system queue on behalf of an Indexed
+    /// Database execute request; the completion is delivered on `completions`
+    /// keyed by `key`.
     pub(crate) fn copy_record_for_storage(
         &self,
         sequence: u64,
+        key: IdbStateId,
         content_process: Uuid,
         storage_key: String,
-        copy_id: u64,
         record: SerializedRecord,
     ) -> Result<(), FileSystemError> {
         if let Err(error) = self.sender.send(ManagerCommand::CopyRecordForStorage {
             sequence,
+            key,
             content_process,
             storage_key,
-            copy_id,
             record,
             reply: self.completions.clone(),
         }) {
             log::error!("failed to send file system copy request: {error}");
-            if let Err(send_error) = self.sender.send(ManagerCommand::ReleaseBarrier(sequence)) {
-                log::error!("failed to release file system copy barrier: {send_error}");
+            let unavailable =
+                FileSystemError::new("UnknownError", "the file system is unavailable");
+            if let Err(send_error) = self.completions.send((key, Err(unavailable.clone()))) {
+                log::error!(
+                    "failed to report unavailable file system for IndexedDB copy: {send_error}"
+                );
             }
-            return Err(FileSystemError::new(
-                "UnknownError",
-                "the file system is unavailable",
-            ));
+            return Err(unavailable);
         }
         Ok(())
-    }
-
-    pub(crate) fn release_barrier(&self, sequence: u64) {
-        if sequence == 0 {
-            return;
-        }
-        if let Err(error) = self.sender.send(ManagerCommand::ReleaseBarrier(sequence)) {
-            log::error!("failed to release file system copy barrier: {error}");
-        }
     }
 }
 
@@ -417,15 +410,6 @@ impl FileSystemHandle {
         };
         if let Err(error) = sender.send(ManagerCommand::Request { request, sequence }) {
             log::error!("failed to send file system request to manager thread: {error}");
-        }
-    }
-
-    pub(crate) fn begin_barrier(&self, sequence: u64) {
-        let Some(sender) = &self.sender else {
-            return;
-        };
-        if let Err(error) = sender.send(ManagerCommand::Barrier(sequence)) {
-            log::error!("failed to send file system barrier: {error}");
         }
     }
 
@@ -500,44 +484,7 @@ fn run_manager(root: PathBuf, receiver: Receiver<ManagerCommand>) {
             recv(receiver) -> command => {
                 match command {
                     Ok(ManagerCommand::Request { request, sequence }) => {
-                        if manager.is_blocked(sequence) {
-                            manager
-                                .blocked_requests
-                                .push(PendingFileRequest { request, sequence });
-                            verification::tla_log!(
-                                manager.tracer,
-                                -> "FileSystemBarrier",
-                                "RequestBlocked",
-                                sequence,
-                            );
-                        } else {
-                            manager.enqueue_request(request);
-                            verification::tla_log!(
-                                manager.tracer,
-                                -> "FileSystemBarrier",
-                                "RequestEnqueued",
-                                sequence,
-                            );
-                        }
-                    }
-                    Ok(ManagerCommand::Barrier(sequence)) => {
-                        manager.pending_barriers.insert(sequence);
-                        verification::tla_log!(
-                            manager.tracer,
-                            -> "FileSystemBarrier",
-                            "BarrierBegin",
-                            sequence,
-                        );
-                    }
-                    Ok(ManagerCommand::ReleaseBarrier(sequence)) => {
-                        manager.pending_barriers.remove(&sequence);
-                        verification::tla_log!(
-                            manager.tracer,
-                            -> "FileSystemBarrier",
-                            "BarrierReleased",
-                            sequence,
-                        );
-                        manager.process_unblocked_requests();
+                        manager.enqueue_request(request, sequence);
                     }
                     Ok(ManagerCommand::RegisterContentProcess(content_process)) => {
                         manager.register_content_process(content_process)
@@ -548,30 +495,30 @@ fn run_manager(root: PathBuf, receiver: Receiver<ManagerCommand>) {
                     }) => manager.authorize_storage_key(content_process, storage_key),
                     Ok(ManagerCommand::CopyRecordForStorage {
                         sequence,
+                        key,
                         content_process,
                         storage_key,
-                        copy_id,
                         record,
                         reply,
                     }) => {
-                        let key = storage_key.clone();
+                        verification::tla_log!(
+                            manager.tracer,
+                            -> "FileSystemCopy",
+                            "CopyEnqueued",
+                            storage_key.clone(),
+                            sequence,
+                            key.trace_label(),
+                        );
+                        let storage_key = storage_key.clone();
                         manager.enqueue_operation(
-                            key,
+                            storage_key,
                             FileSystemOperation::CopyRecord(CopyRecordRequest {
+                                key,
                                 content_process,
-                                copy_id,
                                 record,
                                 reply,
                             }),
                         );
-                        manager.pending_barriers.remove(&sequence);
-                        verification::tla_log!(
-                            manager.tracer,
-                            -> "FileSystemBarrier",
-                            "CopyRecordEnqueued",
-                            sequence,
-                        );
-                        manager.process_unblocked_requests();
                     }
                     Ok(ManagerCommand::ReadBlobForFetch { request }) => {
                         let storage_key = request.storage_key.clone();
@@ -783,8 +730,6 @@ struct FileSystemManager {
     storage_key_queues: HashMap<String, StorageKeyQueue>,
     next_operation_id: u64,
     touched_entries: HashSet<u64>,
-    pending_barriers: BTreeSet<u64>,
-    blocked_requests: Vec<PendingFileRequest>,
     tracer: TLATracer,
 }
 
@@ -840,8 +785,6 @@ impl FileSystemManager {
             storage_key_queues: HashMap::new(),
             next_operation_id: 1,
             touched_entries: HashSet::new(),
-            pending_barriers: BTreeSet::new(),
-            blocked_requests: Vec::new(),
             tracer: TLATracer::new("FileSystem", "formal-web:net", None),
         }
     }
@@ -856,33 +799,6 @@ impl FileSystemManager {
 
     fn touch(&mut self, entry_id: u64) {
         self.touched_entries.insert(entry_id);
-    }
-
-    fn is_blocked(&self, sequence: u64) -> bool {
-        self.pending_barriers
-            .first()
-            .is_some_and(|barrier| *barrier < sequence)
-    }
-
-    fn process_unblocked_requests(&mut self) {
-        loop {
-            let Some(position) = self
-                .blocked_requests
-                .iter()
-                .position(|pending| !self.is_blocked(pending.sequence))
-            else {
-                return;
-            };
-            let pending = self.blocked_requests.remove(position);
-            let sequence = pending.sequence;
-            self.enqueue_request(pending.request);
-            verification::tla_log!(
-                self.tracer,
-                -> "FileSystemBarrier",
-                "BlockedRequestEnqueued",
-                sequence,
-            );
-        }
     }
 
     fn enqueue_operation(&mut self, storage_key: String, operation: FileSystemOperation) {
@@ -1224,7 +1140,7 @@ impl FileSystemManager {
         self.send_task(reply, FileSystemTask::Settle { call, result });
     }
 
-    fn enqueue_request(&mut self, request: FileSystemRequest) {
+    fn enqueue_request(&mut self, request: FileSystemRequest, sequence: u64) {
         let request = match request {
             FileSystemRequest::ReleaseEnvironment {
                 content_process,
@@ -1262,7 +1178,17 @@ impl FileSystemManager {
             self.environment_storage_keys
                 .insert((content_process, env), storage_key.clone());
         }
-        self.enqueue_operation(storage_key, FileSystemOperation::Request(request));
+        verification::tla_log!(
+            self.tracer,
+            -> "FileSystemCopy",
+            "FileSystemRequestEnqueued",
+            storage_key.clone(),
+            sequence,
+        );
+        self.enqueue_operation(
+            storage_key,
+            FileSystemOperation::Request { request, sequence },
+        );
     }
 
     fn request_storage_key(&self, request: &FileSystemRequest) -> String {
@@ -1469,13 +1395,27 @@ impl FileSystemManager {
                 );
                 Some(ActiveOperation::LoadStorageKey)
             }
-            FileSystemOperation::Request(request) => {
+            FileSystemOperation::Request { request, sequence } => {
+                verification::tla_log!(
+                    self.tracer,
+                    -> "FileSystemCopy",
+                    "FileSystemRequestStarted",
+                    storage_key.to_owned(),
+                    sequence,
+                );
                 self.begin_request(storage_key, operation_id, request)
             }
             FileSystemOperation::BlobFetch(request) => {
                 self.begin_blob_fetch(storage_key, operation_id, request)
             }
             FileSystemOperation::CopyRecord(request) => {
+                verification::tla_log!(
+                    self.tracer,
+                    -> "FileSystemCopy",
+                    "CopyStarted",
+                    storage_key.to_owned(),
+                    request.key.trace_label(),
+                );
                 self.begin_copy_record(storage_key, operation_id, request)
             }
             FileSystemOperation::ReleaseEnvironmentForStorageKey {
@@ -1959,8 +1899,8 @@ impl FileSystemManager {
         request: CopyRecordRequest,
     ) -> Option<ActiveOperation> {
         let CopyRecordRequest {
+            key,
             content_process,
-            copy_id,
             record,
             reply,
         } = request;
@@ -1975,7 +1915,7 @@ impl FileSystemManager {
                 );
                 Some(ActiveOperation::InspectReferencedFiles {
                     request: ReferencedReadRequest::CopyRecord {
-                        copy_id,
+                        key,
                         reply,
                         content_process,
                         plan,
@@ -1983,7 +1923,7 @@ impl FileSystemManager {
                 })
             }
             Err(error) => {
-                if let Err(send_error) = reply.send((copy_id, Err(error))) {
+                if let Err(send_error) = reply.send((key, Err(error))) {
                     log::error!(
                         "failed to send file system copy reply for process {} storage key {}: {send_error:?}",
                         content_process,
@@ -2566,12 +2506,12 @@ impl FileSystemManager {
                 }
             }
             ReferencedReadRequest::CopyRecord {
-                copy_id,
+                key,
                 reply,
                 content_process,
                 ..
             } => {
-                if let Err(send_error) = reply.send((copy_id, Err(error))) {
+                if let Err(send_error) = reply.send((key, Err(error))) {
                     log::error!(
                         "failed to send file system copy reply for process {} storage key {}: {send_error:?}",
                         content_process,
@@ -2622,13 +2562,13 @@ impl FileSystemManager {
                 }
             }
             ReferencedReadRequest::CopyRecord {
-                copy_id,
+                key,
                 reply,
                 content_process,
                 plan,
             } => {
                 let result = ranges_result.and_then(|ranges| assemble_copy_record(plan, ranges));
-                if let Err(send_error) = reply.send((copy_id, result)) {
+                if let Err(send_error) = reply.send((key, result)) {
                     log::error!(
                         "failed to send file system copy reply for process {} storage key {}: {send_error:?}",
                         content_process,

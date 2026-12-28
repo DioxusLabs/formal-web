@@ -674,13 +674,6 @@ impl FileSystemManager {
             }
             _ => false,
         };
-        if self
-            .blocked_requests
-            .iter()
-            .any(|pending| matches(&pending.request))
-        {
-            return true;
-        }
         self.storage_key_queues.values().any(|queue| {
             if let Some(ActiveOperation::GetStream {
                 content_process: active_process,
@@ -698,7 +691,7 @@ impl FileSystemManager {
                 .queue
                 .iter()
                 .any(|queued| match queued.operation.as_ref() {
-                    Some(FileSystemOperation::Request(request)) => matches(request),
+                    Some(FileSystemOperation::Request { request, .. }) => matches(request),
                     _ => false,
                 })
         })

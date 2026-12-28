@@ -1,10 +1,13 @@
 use std::cell::{Cell, RefCell};
+use std::mem::replace;
 use std::rc::Rc;
 
 use ipc_messages::indexeddb::{
     IdbCursorDirection, IdbError, IdbGetAllKind, IdbKeyRange, IdbName, IdbOperation, IdbSource,
     IndexedDbRequest,
 };
+use ipc_messages::network::Request as NetworkRequest;
+use ipc_messages::safe_passing_of_structured_data::{PrimitiveValue, SerializedRecord};
 use js_engine::gc::{GcCell, gc_cell_new};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
@@ -18,7 +21,8 @@ use crate::indexeddb::key_range::{
 };
 use crate::indexeddb::object_store::IdbObjectStore;
 use crate::indexeddb::realm::{
-    realm_idb_info, send_indexeddb_request, trace_state_id, with_idb_factory,
+    realm_idb_info, realm_storage_key, send_indexeddb_request, send_network_request,
+    trace_state_id, with_idb_factory,
 };
 use crate::indexeddb::transaction::{IdbTransaction, TransactionState};
 use crate::js::Types;
@@ -518,7 +522,7 @@ pub(crate) fn asynchronously_execute_request(
     transaction: &IdbTransaction,
     source: IdbSource,
     source_object: Option<RequestSourceObject>,
-    operation: IdbOperation,
+    mut operation: IdbOperation,
     existing_request: Option<IdbRequest>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<IdbRequest, Types> {
@@ -537,6 +541,51 @@ pub(crate) fn asynchronously_execute_request(
             create_request(factory, request_id, Some(transaction), source_object, ec)?
         };
         let request_id = request.id;
+        // A stored record whose value references file bytes sends its copy to the
+        // file system queue before the execute request, so later file system
+        // requests queue behind the copy; the execute request carries a
+        // placeholder value until the copied record arrives.
+        let needs_copy = match &operation {
+            IdbOperation::Add { value, .. } | IdbOperation::Put { value, .. } => {
+                value.contains_file_reference()
+            }
+            IdbOperation::UpdateCursorRecord { value, .. } => value.contains_file_reference(),
+            _ => false,
+        };
+        let mut pending_copy = false;
+        if needs_copy {
+            let record = match &mut operation {
+                IdbOperation::Add { value, .. } | IdbOperation::Put { value, .. } => replace(
+                    value,
+                    SerializedRecord::Primitive(PrimitiveValue::Undefined),
+                ),
+                IdbOperation::UpdateCursorRecord { value, .. } => replace(
+                    value,
+                    SerializedRecord::Primitive(PrimitiveValue::Undefined),
+                ),
+                _ => unreachable!("checked needs_copy"),
+            };
+            match realm_storage_key(ec)? {
+                Some(storage_key) => {
+                    send_network_request(
+                        ec,
+                        NetworkRequest::CopyIdbRecord {
+                            content_process: info.content_process,
+                            storage_key,
+                            factory: info.reply.factory,
+                            request: request_id,
+                            record,
+                        },
+                    )?;
+                    pending_copy = true;
+                }
+                None => {
+                    operation = IdbOperation::Fail {
+                        error: IdbError::new("UnknownError", "the storage key is unavailable"),
+                    };
+                }
+            }
+        }
         // Step 4: Add request to the end of transaction’s request list.
         // Note: the request list is parallel state; the ExecuteRequest message adds the request to it in net.
         // Step 5: Run these steps in parallel:
@@ -566,6 +615,7 @@ pub(crate) fn asynchronously_execute_request(
                 transaction: transaction.id,
                 source,
                 operation,
+                pending_copy,
             },
         )?;
         transaction.note_request_sent(request_id);

@@ -32,6 +32,11 @@ impl IdbStateId {
     pub fn new(factory: Uuid, local: u64) -> Self {
         Self { factory, local }
     }
+
+    /// Formats the id the way trace events name it.
+    pub fn trace_label(self) -> String {
+        format!("{}:{}", self.factory, self.local)
+    }
 }
 
 /// <https://w3c.github.io/IndexedDB/#name>
@@ -395,7 +400,7 @@ pub enum IdbOperation {
         cursor_request: u64,
         value: SerializedRecord,
     },
-    /// A put whose referenced file bytes could not be copied on the file
+    /// A request whose referenced file bytes could not be copied on the file
     /// system queue.
     Fail {
         error: IdbError,
@@ -487,6 +492,9 @@ pub enum IndexedDbRequest {
         transaction: u64,
         source: IdbSource,
         operation: IdbOperation,
+        /// The operation's value is a placeholder whose copied record arrives
+        /// from the file system queue keyed by this request.
+        pending_copy: bool,
     },
     CommitTransaction {
         reply: IdbReplyTarget,

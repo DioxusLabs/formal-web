@@ -63,13 +63,40 @@ cancellation (`CancelStream`), or environment release, and each `ReadChunk`
 trace event records the entry's lock state for model validation.  File copies — both writing a referenced `File` into a writable
 stream and copying a referenced blob for Indexed Database storage — run on the
 file system pool in bounded chunks while their operation holds the key queue.
-The Indexed Database copy is asynchronous: the put request waits in the
-manager's pending-copy set until the file system manager reports completion.
-Indexed Database copies are ordered with the content's later file system
-requests by the net main loop's sequence barriers; the barrier state machine is
-modelled by `verification/tla_specs/FileSystemBarrier.tla`.  A `blob:` URL fetch's
-referenced bytes are read on the file system pool; the fetch stays pending and
-the reply is sent on the fetch reply channel.
+The Indexed Database copy is asynchronous: content sends the copy command
+before the put's execute request, and the Indexed Database manager holds the
+operation until the copy result arrives.  A `blob:` URL fetch's referenced
+bytes are read on the file system pool; the fetch stays pending and the reply
+is sent on the fetch reply channel.
+
+### Content-ordered Indexed Database copies
+
+A read or a copy of a `FileReference` checks the entry's version against the
+reference's snapshot state and fails with `NotReadableError` when they differ;
+that check is what keeps a stale reference from returning changed bytes.
+
+A put whose record references file bytes needs the copy to run before any file
+system request content issues after the put.  Content detects the file
+reference while it serializes the record and sends `Request::CopyIdbRecord`
+(the record and its execute request's `(factory, request)` id) to net before
+sending the Indexed Database `ExecuteRequest`; the execute request that needs
+the copy is marked `pending_copy = true` and carries a placeholder value.  The
+net main loop
+routes the copy command to this manager in arrival order, so the copy joins the
+storage key queue exactly where content issued it: earlier file system requests
+run before it and later ones run after it, with no ordering state in the main
+loop or either manager.
+
+The copy runs like any other storage key operation (`CopyRecord`), and its
+completion carries the `(factory, request)` id to the Indexed Database manager.
+That manager pairs the result with the execute request in whichever order they
+arrive: an execute request that arrives first waits in
+`pending_copy_requests`, and a copy result that arrives first waits in
+`completed_copies`; a request whose transaction was dropped or ended before
+the result arrives records the id in `dropped_copy_requests` so the late
+result is discarded.  The pair is modelled by
+`verification/tla_specs/FileSystemCopy.tla`; see `verification/README.md`
+("FileSystemCopy scope") for the model.
 
 The user agent sends `ReleaseContentProcess` when a content process exits, so
 net releases the locks and jobs of every environment in that process.
@@ -80,11 +107,10 @@ assert `QueuesWellFormed`, and closed stream and access records are removed
 from the manager maps instead of accumulating.
 
 `FileSystemCopyHandle` is a second handle to the manager's command channel.
-The Indexed Database manager uses it to copy the file-referenced parts of a
-record before storing the record; in-memory byte-sequence parts move through
-untouched, a missing or changed reference turns the put into an
-`IdbOperation::Fail` with that error, and a value with no file reference is not
-copied or cloned.
+The net main loop uses it to copy the file-referenced parts of a record before
+storing the record; in-memory byte-sequence parts move through untouched, a
+missing or changed reference turns the put into an `IdbOperation::Fail` with
+that error, and a value with no file reference is not copied or cloned.
 
 ## Remaining work
 

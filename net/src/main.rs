@@ -7,7 +7,8 @@ use backend::{Backend, FetchReply, NetworkBackend, NetworkPartitionKey};
 use ipc_messages::content::{
     Command as ContentCommand, DocumentFetchId, FetchRequest, FetchResponse,
 };
-use ipc_messages::indexeddb::IndexedDbRequest;
+use ipc_messages::filesystem::FileSystemError;
+use ipc_messages::indexeddb::IdbStateId;
 use ipc_messages::network::{Request, Response, ResponseRecipient};
 use std::collections::HashMap;
 use std::env;
@@ -94,14 +95,18 @@ pub fn run_net_process_with_server(
     let mut file_system = filesystem::FileSystemHandle::spawn(storage_root.clone());
     let (copy_completion_sender, copy_completion_receiver) =
         crossbeam_channel::unbounded::<filesystem::CopyCompletion>();
-    let file_system_copy = file_system.copy_handle(copy_completion_sender);
+    let file_system_copy = file_system.copy_handle(copy_completion_sender.clone());
     let mut indexed_db = indexeddb::IndexedDbHandle::spawn(
         storage_root,
         TLATracer::new("IndexedDB", "formal-web:net", None),
-        file_system_copy,
         copy_completion_receiver,
     );
 
+    // Main-loop sequence of the messages this loop receives.  The file system
+    // and Indexed Database managers pass it to their FileSystemCopy trace
+    // events so the model checks that a record's copy precedes the entry's
+    // execute request and any later file system request
+    // (verification/tla_specs/FileSystemCopy.tla).
     let mut sequence: u64 = 0;
     let loop_result: Result<(), String> = loop {
         crossbeam_channel::select! {
@@ -209,13 +214,39 @@ pub fn run_net_process_with_server(
                                 }
                             }
                             Request::IndexedDb(indexeddb_request) => {
-                                if matches!(
-                                    &indexeddb_request,
-                                    IndexedDbRequest::ExecuteRequest { .. }
-                                ) {
-                                    file_system.begin_barrier(sequence);
-                                }
                                 indexed_db.handle_request(indexeddb_request, sequence);
+                            }
+                            Request::CopyIdbRecord {
+                                content_process,
+                                storage_key,
+                                factory,
+                                request,
+                                record,
+                            } => {
+                                let key = IdbStateId::new(factory, request);
+                                if let Some(copy) = file_system_copy.clone() {
+                                    if let Err(error) = copy.copy_record_for_storage(
+                                        sequence,
+                                        key,
+                                        content_process,
+                                        storage_key,
+                                        record,
+                                    ) {
+                                        log::error!(
+                                            "failed to copy IndexedDB record for {key:?}: {error:?}"
+                                        );
+                                    }
+                                } else if let Err(error) = copy_completion_sender.send((
+                                    key,
+                                    Err(FileSystemError::new(
+                                        "UnknownError",
+                                        "the file system is unavailable",
+                                    )),
+                                )) {
+                                    log::error!(
+                                        "failed to report unavailable file system for IndexedDB copy: {error}"
+                                    );
+                                }
                             }
                             Request::FileSystem(request) => {
                                 file_system.handle_request(request, sequence);
