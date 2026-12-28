@@ -31,7 +31,7 @@ Init == ports = {}
 
 ----------------------------------------------------------------------------
 
-\* https://html.spec.whatwg.org/multipage/l#message-port-post-message-steps
+\* https://html.spec.whatwg.org/multipage/web-messaging.html#message-port-post-message-steps
 NewMessageChannel(id1, id2, el) ==
     /\ id1 /= id2
     /\ el \in EventLoopId
@@ -63,7 +63,7 @@ TransferReceive(id, el) ==
         /\ ports' = UpdatePort(p, [p EXCEPT !.event_loop = el])
 
 
-\* https://html.spec.whatwg.org/multipage/l#message-port-post-message-steps
+\* https://html.spec.whatwg.org/multipage/web-messaging.html#message-port-post-message-steps
 PostMessage(src_id, el, msg) ==
     \E src, tgt \in ports :
         /\ src.id           = src_id
@@ -72,7 +72,7 @@ PostMessage(src_id, el, msg) ==
         /\ SelectSeq(tgt.queue, LAMBDA e : e = msg) = <<>>
         /\ ports' = UpdatePort(tgt, [tgt EXCEPT !.queue = Append(@, msg)])
 
-\* https://html.spec.whatwg.org/multipage/l#message-port-post-message-steps
+\* https://html.spec.whatwg.org/multipage/web-messaging.html#message-port-post-message-steps
 \* The part inside `Add a task that runs the following steps`.
 ReceiveMessage(port_id) ==
     \E p \in ports :

@@ -50,9 +50,6 @@ success/error task.  Storage keys come from `content/src/storage/`.
 
 ## Stubs and remaining work
 
-- Key paths are evaluated over the structured-serialized value, so
-  Blob/File type-specific properties (`size`, `type`, `name`, `lastModified`)
-  are not visible; content does not implement `Blob`/`File` yet.
 - Key paths are stored as `IdbKeyPath::String`/`Array` of Rust `String`, so a
   lone surrogate in a `keyPath` is not preserved (object store and index names
   use `IdbName` UTF-16 code units).

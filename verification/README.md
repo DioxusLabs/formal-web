@@ -6,7 +6,7 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 - Trace specs live under `verification/tla_specs/`, and recorded NDJSON logs plus TLC working files live in temporary directories that are removed after validation.
 - `VerificationRun::finish()` requires all top-level `TraceSender` clones to be dropped so shutdown can observe channel closure and complete.
 - Verification uses the local TLA+ Toolbox jar at `/Applications/TLA+ Toolbox.app/Contents/Eclipse/tla2tools.jar` by default.
-- `./verification/verify-specs.sh` is the canonical end-to-end verification: it starts the embedder headless with TLA+ tracing, runs a WebDriver session through the trace pages under `verification/` (a page with a nested iframe, the port workflow page, a page whose canvas commits outrun a blocked content event loop, a page playing a video, a page with a pending animation frame callback, a page whose worker canvas outruns a blocked document, a page whose child navigables navigate concurrently, and a page whose document load lifecycle — a head style sheet, a deferred external script, two delayed images — the Navigation model records), collects trace events, and validates all specs (Navigation, RenderingOpportunity, …) against their models. Each page is settled before the next navigation, since a page reached by the next navigation stops recording its step.
+- `./verification/verify-specs.sh` is the canonical end-to-end verification: it starts the embedder headless with TLA+ tracing, runs a WebDriver session through the trace pages under `verification/` (a page with a nested iframe, the port workflow page, a page whose canvas commits outrun a blocked content event loop, a page playing a video, a page with a pending animation frame callback, a page whose worker canvas outruns a blocked document, a page whose child navigables navigate concurrently, a page whose document load lifecycle — a head style sheet, a deferred external script, two delayed images — the Navigation model records, a page that drives the File System workflow in a window and a dedicated worker, and a page that puts a file-referenced record into IndexedDB while a later file system request arrives), collects trace events, and validates all specs (Navigation, RenderingOpportunity, …) against their models. Each page is settled before the next navigation, since a page reached by the next navigation stops recording its step.
 - Both verification scripts rebuild every helper they spawn (embedder, content, net, graphics); keep that list complete, since a stale helper can leave the embedder blocked in shutdown (see `AGENTS.md`, "IPC wire format consistency").
 - `webdriver-screenshot-check` decodes WebDriver screenshots with the `image`
   crate, which no other target in this crate uses. It is therefore behind the
@@ -22,8 +22,9 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 |---|---|---|
 | `Navigation` | content `ContentCreateChildNavigable`/`ContentCreateTopLevelNavigable`/`ContentCompleteNavigableCreation`/`StepsToFireBeforeUnload`, UA `UserAgentCreateNavigable`/`UserAgentCompleteNavigableCreation`/`ObtainSimilarOriginWindowAgent`/`ReuseActiveWindow`/`DestroyChildNavigable`/`Navigate`/`SetOngoingNavigation`/`CheckIfUnloadingIsCanceled`/`AbandonNavigation`/`FinalizeCrossDocumentNavigation`, and content `ParsingDone`/`DomContentLoaded`/`NothingDelaysLoad`/`DocumentLoad` for the document load lifecycle | the navigable/navigation state machine, including the two-step creation of a navigable under both initiators, several navigations in flight at once, and every document's browsing context group, origin, site and agent cluster; and the asynchronous points of each document's load lifecycle |
 | `RenderingOpportunity` | UA `CreateFrame` (the navigable-creation part of the navigation path, traced from the creation paths) /`NoteUiStateUpdate` (including the next cycle's notes an animating composition makes)/`RenderingOpportunity`/`RenderStarted` (the cycle's deadline is armed at graphics), content `UpdateTheRendering`, graphics `FrameStored` (the top-level frame was stored, which is what satisfies the render cycle's deadline) / `GraphicsComputed`/`Deadline`/`OutOfBandComputed` (the event name is the composition kind, traced immediately before the frame is sent) and `FrameDropped` (a frame from a superseded cycle), UA `MissedFrame` | the render cycle documented in `user_agent/README.md` ("Rendering pipeline"): the rendering-opportunity gate, update the rendering, the three composition kinds, and the depth of the updates the user agent holds |
-| `IndexedDB` | content `IDBFactoryOpen`/`IDBFactoryDeleteDatabase`/`IDBFactoryDatabases`/`IDBDatabaseTransaction`/`IDBDatabaseClose`/`IDBDatabaseCreateObjectStore`/`IDBDatabaseDeleteObjectStore`/`IDBObjectStoreCreateIndex`/`IDBObjectStoreDeleteIndex`/`IDBTransactionCommit`/`IDBTransactionAbort`/`AsynchronouslyExecuteRequest`/`AsynchronouslyExecuteRequestAgain`, net `AddToConnectionQueue`/`CreateTransaction`/`UpdateParallelStoreAndIndexSets`/`AddToParallelRequestList`/`DispatchExecuteRequest`/`BeginCommitATransaction`/`AbortATransaction`/`RecordTransactionCommitted`/`SetClosePendingFlag`/`RecordDispatchedVersionChangeEvent`/`SnapshotTheSetOfDatabases`/`DescribeDatabase`/`CompleteDescribeDatabase`/`OpenADatabaseConnection`/`DeleteADatabase`/`WaitForAllEventsToBeFired`/`UpgradeADatabase`/`ExecuteRequest`/`StartATransaction`/`WriteOutstandingChanges`/`WaitForUpgradeTransactionToFinish`/`FinishDeletingADatabase`/`CloseADatabaseConnection`/`ForceCloseADatabaseConnection`/`RequestEventFinished`/`TransactionInactive`/`AutomaticallyCommitATransaction`, content `FireUpgradeNeededEvent`/`FireEventAtOpenRequest`/`FireVersionChangeEvent`/`FireASuccessEvent`/`FireAnErrorEvent`/`FireAbortErrorAtRequest`/`AbortTransactionSteps`/`FireCompleteEvent`/`FireAbortEvent`/`FireCloseEvent`/`SettlePromise`/`ReturnFromUpgradeNeededHandler`/`ReturnFromVersionChangeHandler`/`ReturnFromSuccessHandler`/`ReturnFromErrorHandler`/`ReturnFromCompleteHandler`/`ReturnFromAbortHandler`/`ReturnFromOtherHandler`/`CleanupATransaction` | the Indexed Database state machine from `IndexedDB.tla` (the design document's model): connection queues, open/upgrade/blocking waits, upgrade transactions, request execution and transaction commit, with transaction ids aliased from the implementation's ids to the model's creation sequence |
+| `IndexedDB` | content `IDBFactoryOpen`/`IDBFactoryDeleteDatabase`/`IDBFactoryDatabases`/`IDBDatabaseTransaction`/`IDBDatabaseClose`/`IDBDatabaseCreateObjectStore`/`IDBDatabaseDeleteObjectStore`/`IDBObjectStoreCreateIndex`/`IDBObjectStoreDeleteIndex`/`IDBTransactionCommit`/`IDBTransactionAbort`/`AsynchronouslyExecuteRequest`/`AsynchronouslyExecuteRequestAgain`, net `AddToConnectionQueue`/`CreateTransaction`/`UpdateParallelStoreAndIndexSets`/`AddToParallelRequestList`/`DispatchExecuteRequest`/`BeginCommitATransaction`/`AbortATransaction`/`RecordTransactionCommitted`/`SetClosePendingFlag`/`RecordDispatchedVersionChangeEvent`/`SnapshotTheSetOfDatabases`/`DescribeDatabase`/`CompleteDescribeDatabase`/`OpenADatabaseConnection`/`DeleteADatabase`/`WaitForAllEventsToBeFired`/`UpgradeADatabase`/`ExecuteRequest`/`StartATransaction`/`WriteOutstandingChanges`/`WaitForUpgradeTransactionToFinish`/`FinishDeletingADatabase`/`CloseADatabaseConnection`/`ForceCloseADatabaseConnection`/`RequestEventFinished`/`TransactionInactive`/`CopyRequested`/`CopyBytesDelivered`/`AutomaticallyCommitATransaction`, content `FireUpgradeNeededEvent`/`FireEventAtOpenRequest`/`FireVersionChangeEvent`/`FireASuccessEvent`/`FireAnErrorEvent`/`FireAbortErrorAtRequest`/`AbortTransactionSteps`/`FireCompleteEvent`/`FireAbortEvent`/`FireCloseEvent`/`SettlePromise`/`ReturnFromUpgradeNeededHandler`/`ReturnFromVersionChangeHandler`/`ReturnFromSuccessHandler`/`ReturnFromErrorHandler`/`ReturnFromCompleteHandler`/`ReturnFromAbortHandler`/`ReturnFromOtherHandler`/`CleanupATransaction` | the Indexed Database state machine from `IndexedDB.tla` (the design document's model): connection queues, open/upgrade/blocking waits, upgrade transactions, request execution and transaction commit, with transaction ids aliased from the implementation's ids to the model's creation sequence, and the copy pairing for requests whose stored value references file bytes |
 | `MessagePort` | content `NewChannel`/`PostMessage`/`ReceiveMessage`/`Transfer`/`TransferReceive`, UA `RouteMessage`, content `RunTask` (the last two are the implementation-level routing/task events, skipped by the coarse trace consumer) | the cross-process port workflow mapped to the HTML spec's channel messaging steps: channel creation, the FIFO port message queue ordering (each `ReceiveMessage` pop is checked against the abstract queue head), and the transfer/transfer-receive transitions |
+| `FileSystem` | content `StorageManagerGetDirectory`/`FileSystemDirectoryHandleGetFileHandle`/`FileSystemDirectoryHandleRemoveEntry`/`FileSystemFileHandleCreateWritable`/`WriteAChunkWithBufferSource`/`WriteAChunkWithFile`/`CloseAlgorithm`/`WriteAChunkRejectedInScript`/`WritableStreamAbort`/`FileSystemFileHandleCreateSyncAccessHandle`/`FileSystemSyncAccessHandleRead`/`FileSystemSyncAccessHandleWrite`/`FileSystemSyncAccessHandleClose`/`FileSystemFileHandleGetFile`/`BlobGetStream`/`RunTask`/`ResumeWorker`/`Unload`, net `StartFileSystemOperation`/`GetDirectorySteps`/`GetFileHandleSteps`/`RemoveEntrySteps`/`CreateWritableSteps`/`WriteAChunkSteps`/`WriteCopyChunk`/`CloseAlgorithmSteps`/`AbortAlgorithmSteps`/`CreateSyncAccessHandleSteps`/`ReadSteps`/`WriteSteps`/`CloseSteps`/`GetFileSteps`/`GetStreamSteps`/`ReadChunk`/`ReleaseEnvironment` | the File System Standard state machine from `FileSystem.tla`: per-storage-key file system queues and worker-pool operation dispatch/completion, locators, entries and locks, writable streams, sync access handles, get stream reads, script/parallel task queues and worker resumption, in a window, a child frame on a second storage key, and a dedicated worker |
 
 ### Navigation scope
 
@@ -199,10 +200,17 @@ Indexed Database algorithm or model action they run; each method records a
 trace event for the specific model action it performs (`AddToConnectionQueue`,
 `CreateTransaction`, `FireVersionChangeEvent`, `ReturnFromSuccessHandler`, and
 so on) rather than a generic queue processing or task-dispatch event.  The
-transaction request list lives on the parallel side: content sends
-`TransactionInactive` when an event finishes or cleanup deactivates a
-transaction, net removes the request from the list, and net starts
-`AutomaticallyCommitATransaction` when the list is empty.  The manager
+transaction request list lives on the parallel side, while script keeps a
+mirror count: `AsynchronouslyExecuteRequest` adds a request, a success or error
+event return removes one, and when the mirror reaches zero the script state
+enters `committing` (commit a transaction step 1), as it also does when cleanup
+or an upgradeneeded return deactivates a transaction with no requests.  Content
+sends `TransactionInactive` or `request_event_finished` when an event finishes
+or cleanup deactivates a transaction, net removes the request from its list,
+and net starts `AutomaticallyCommitATransaction` once that list is empty.
+`CommitIsSent` accepts either an explicit commit message or this automatic
+transition when the script mirror is empty and its notification is in flight
+or the parallel side is ready to auto-commit.  The manager
 dispatches a request's operation to the database worker through
 `DispatchExecuteRequest`, which records the request as in flight once it is at
 the head of the transaction's unprocessed request list, and `ExecuteRequest`
@@ -367,15 +375,96 @@ pipeline"). Expressing that recovery in the model would need a distinct
 `CompositionChanged`-style note event and a `request_next_frame` recovery
 action, and is deferred.
 
+### FileSystem scope
+
+`FileSystem.tla` models the script objects on the content side and the parallel
+state on net, joined by per-storage-key `fileSystemQueues` and per-environment
+task queues.  `StartFileSystemOperation` marks a key's queue head as started
+without removing it; the manager thread runs the state-machine transitions and
+dispatches only actual file I/O to the worker pool.  The completion action for
+that head removes it and clears `activeOperations[key]`, so each key runs one
+operation at a time while different keys can be in flight together.
+Each realm (window or dedicated worker) has its own file system environment id,
+which every `FileSystem` trace event carries as its first argument; the trace
+consumer's `TraceEnvironments` is the set of ids in the trace and
+`TraceWorkers` comes from the sync-access-handle script events.  Entry ids are
+a persisted counter, and stream, access-handle, iterator and promise ids are a
+UUID scope plus a local counter; the trace data renderer renumbers the distinct
+code ids to the model's 1-based id spaces in event order.  File handles are
+found by environment and name, and `File` script objects by environment, entry
+and version.
+
+Content traces script calls before sending their request to net (the script
+actions), traces `RunTask` when a `FileSystemTask` runs on the window or worker
+event loop, `ResumeWorker` after a synchronous reply returns, and `Unload`
+when a document or worker tears down before sending `ReleaseEnvironment`.  Net
+traces `StartFileSystemOperation` when a storage key's queue head starts, each
+queue step when the head completes (on the manager thread for operations with
+no disk work, after the worker returns for disk work), one `ReadChunk` per
+streamed chunk and one
+for the loop close before sending its task, `CancelStream` when an active read
+is cancelled, and `ReleaseEnvironment` when the environment release marker
+runs.  `ReadChunk` carries the referenced entry's lock state, and the trace
+wrapper checks that state against the model before running the action, so a
+read without the model's shared lock fails validation.  Each net event
+carries the storage key as its last argument; the trace renderer maps storage
+keys to the model's `StorageKeys` and environments to their keys so script
+actions enqueue onto the environment's key queue.  A get-stream read takes a shared lock on its file entry for
+the duration of the read; the model's `LocksMatchHolders` counts that lock.  Net's `GetDirectorySteps`/`GetFileHandleSteps`/
+`CreateWritableSteps`/`CreateSyncAccessHandleSteps` events carry the code id
+the request created so the renderer can renumber later references.
+
+The model omits subdirectories, directory iteration, `resolve()`,
+`isSameEntry()`, `getDirectoryHandle()`, `seek` and `truncate`, so those
+operations produce no `FileSystem` trace events and the verification page
+uses only modeled operations.  The model's file data is a sequence of abstract
+chunks (one per write), while code reads bounded byte chunks; the verification
+page writes a single chunk to each file it streams, so the model's `ReadChunk`
+chunk count matches.  `verification/filesystem-trace-page.html` drives the
+window workflow (getDirectory, getFileHandle, createWritable with buffer and
+File chunks, close, rejected write, abort, getFile, get stream, removeEntry),
+a child frame on its own file URL with a second storage key, and a data-URL
+dedicated worker that creates a sync access handle and runs write, read and
+close.
+
+### Indexed Database file copies
+
+`IndexedDB.tla` models the copy pairing on a request record's `copyState`:
+`CopyRequested` records a copy-backed execute request arriving, and
+`CopyBytesDelivered` records the copied record result arriving from the file
+system queue.  Whichever arrives first waits for the other: `waiting` when the
+execute request arrived first, `parked` when the bytes arrived first, `ready`
+once both are present.  `CopyRequested` moves a parked request to `ready` and a
+request with no copy to `waiting`; `CopyBytesDelivered` moves a waiting request
+to `ready` and parks bytes for a request that has not arrived;
+`DispatchExecuteRequest` does not dispatch a request whose copy state is still
+`waiting` or `parked`.  `CopyPairingWellFormed` requires a waiting or parked
+request not to be processed and no in-flight transaction head to be waiting or
+parked.  Net emits `CopyRequested` when the Indexed Database manager processes a
+copy-backed execute request and `CopyBytesDelivered` when the file system
+manager's copy completion arrives.  `verification/filesystem-copy-trace-page.html`
+creates a file, stores a plain record, then stores a large plain record followed
+in the same task by a record containing the file and a file system request, so
+the trace records a copy-backed request and its copy result.  The later request
+creates `after.txt`, so the copy's version check succeeds.  The file system side
+of the copy is not modelled separately: the copy runs on the existing file
+system queue, and the version check that turns a changed or removed
+`FileReference` into `NotReadableError` is outside the model.
+
 ### Adding a spec
 
 1. Write `{Name}.tla` (the model) and `{Name}Trace.tla` (the trace consumer) plus `{Name}.cfg` / `{Name}Trace.cfg` in `verification/tla_specs/`. Discovery is automatic from the flat `.tla` files.
-2. Emit events from code with `verification::tla_log!(tracer, -> "{Name}", "Event", args...)`. Producers holding a `TraceSender`/`TLATracer` are the UA, content processes, the graphics process, and the embedder apps. A producer that owns the state a composition decides traces it before sending the message that reports it: a stamp taken after the send can land behind the receiver's own events on the shared clock.
+2. Emit events from code with `verification::tla_log!(tracer, -> "{Name}", "Event", args...)`; content realms use the spec-parameterized `content/src/js/platform_objects.rs` helpers (`log_tla_event`, `log_tla_event_with_environment`). Trace helpers stay general across specs — pass the spec and event at the call site instead of adding a per-spec or per-event wrapper. Producers holding a `TraceSender`/`TLATracer` are the UA, content processes, the graphics process, and the embedder apps. A producer that owns the state a composition decides traces it before sending the message that reports it: a stamp taken after the send can land behind the receiver's own events on the shared clock.
 3. For specs whose event args need TLA+ numeric types (e.g. generation counters), extend `collect_trace_ids_for_spec` / `render_trace_data_module_for_spec` in `verification/src/validate.rs` with a custom event renderer (see `render_gpu_rendering_trace_event`, which renders generation/region args as integer literals).
 4. `./verification/verify-specs.sh` picks the new spec up automatically; a `CHECK {Name} ... OK` line means the recorded trace is consistent with the model.
 
 ### Spec file style
 
+- The spec anchor URLs and `Step N:` comments in the `.tla` files are checked
+  by the web-standards skill's `spec.mjs verify`: a quoted phrase is matched as
+  a fragment of the rendered step, and a step comment that names another
+  algorithm uses `Step N of <url#anchor>:`.  See
+  `.agents/skills/web-standards/SKILL.md` for the verify command.
 - The `.tla` model files carry **no prose**: at most a one-line comment stating the
   reason the spec exists. The model's definitions, action names, and invariants
   are the documentation — explanatory paragraphs about the modeled system live in

@@ -239,6 +239,19 @@ settle 40
 navigate "verification/document-load-trace-page.html"
 settle 20
 
+# A page exercising the File System Standard workflow in a window and a
+# dedicated worker: root directory creation, file creation, writable streams
+# (including a copy from a File and a rejected chunk), abort, getFile, get
+# stream, removal, and synchronous access handles.
+navigate "verification/filesystem-trace-page.html"
+settle 40
+
+# A page that puts a file-referenced record into IndexedDB while a later file
+# system request arrives, so the trace records the copy-backed execute request
+# pairing with the content-issued copy result.
+navigate "verification/filesystem-copy-trace-page.html"
+settle 30
+
 webdriver_request DELETE "/session/${SESSION_ID}" >/dev/null
 SESSION_ID=""
 

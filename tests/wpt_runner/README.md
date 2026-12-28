@@ -55,6 +55,11 @@ time, its change against the previous local run, and the process-tree memory
 summary. Set `CODSPEED_ENV=1` on a local run so the metrics are written to the
 CodSpeed results directory, matching what the CI action does.
 
+On macOS the process-tree monitor runs `ps`; if `/bin/ps` is rejected with
+`Operation not permitted` inside a sandbox, follow the non-setuid `ps`
+workaround in `webview/README.md` ("Frame latency benchmark") or run the
+benchmark outside the sandbox.
+
 ```bash
 # macOS default fast path (V8, IOSurface, AVFoundation)
 cargo build --release --locked -p content -p graphics -p net -p embedder -p wpt_runner

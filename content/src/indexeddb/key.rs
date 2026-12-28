@@ -536,6 +536,44 @@ where
 
 /// Looks up one identifier of a key path on a serialized record (<https://w3c.github.io/IndexedDB/#evaluate-a-key-path-on-a-value>).
 fn lookup_serialized_property(record: &SerializedRecord, name: &str) -> Option<SerializedRecord> {
+    match (record, name) {
+        (SerializedRecord::Blob(blob), "size") => {
+            return Some(SerializedRecord::Primitive(PrimitiveValue::Number(
+                blob.size() as f64,
+            )));
+        }
+        (SerializedRecord::Blob(blob), "type") => {
+            return Some(SerializedRecord::Primitive(PrimitiveValue::String(
+                blob.type_.encode_utf16().collect(),
+            )));
+        }
+        (SerializedRecord::File { blob, .. }, "size") => {
+            return Some(SerializedRecord::Primitive(PrimitiveValue::Number(
+                blob.size() as f64,
+            )));
+        }
+        (SerializedRecord::File { blob, .. }, "type") => {
+            return Some(SerializedRecord::Primitive(PrimitiveValue::String(
+                blob.type_.encode_utf16().collect(),
+            )));
+        }
+        (
+            SerializedRecord::File {
+                name: file_name, ..
+            },
+            "name",
+        ) => {
+            return Some(SerializedRecord::Primitive(PrimitiveValue::String(
+                file_name.encode_utf16().collect(),
+            )));
+        }
+        (SerializedRecord::File { last_modified, .. }, "lastModified") => {
+            return Some(SerializedRecord::Primitive(PrimitiveValue::Number(
+                *last_modified as f64,
+            )));
+        }
+        _ => {}
+    }
     if name == "length" && !matches!(record, SerializedRecord::Object(_)) {
         let length = match record {
             SerializedRecord::Primitive(PrimitiveValue::String(units)) => units.len() as f64,

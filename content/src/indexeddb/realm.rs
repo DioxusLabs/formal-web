@@ -103,9 +103,9 @@ pub(crate) fn with_existing_idb_factory<R>(
     })
 }
 
-pub(crate) fn send_indexeddb_request(
+pub(crate) fn send_network_request(
     ec: &mut dyn ExecutionContext<Types>,
-    request: IndexedDbRequest,
+    request: NetworkRequest,
 ) -> Completion<(), Types> {
     let sender = with_global_scope(ec, |global_scope, _ec| {
         Ok(global_scope.network_extension_sender())
@@ -118,6 +118,13 @@ pub(crate) fn send_indexeddb_request(
         ));
     };
     sender
-        .send(NetworkRequest::IndexedDb(request))
+        .send(request)
         .map_err(|error| dom_exception_named_value("UnknownError", &error.to_string(), ec))
+}
+
+pub(crate) fn send_indexeddb_request(
+    ec: &mut dyn ExecutionContext<Types>,
+    request: IndexedDbRequest,
+) -> Completion<(), Types> {
+    send_network_request(ec, NetworkRequest::IndexedDb(request))
 }

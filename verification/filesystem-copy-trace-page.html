@@ -1,0 +1,56 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>File System copy trace</title>
+<base href="https://example.com/">
+<script>
+async function run() {
+  try {
+    const directory = await navigator.storage.getDirectory();
+    const handle = await directory.getFileHandle("copy.txt", { create: true });
+    const writable = await handle.createWritable();
+    await writable.write("copy payload");
+    await writable.close();
+    const file = await handle.getFile();
+
+    const open = indexedDB.open("d2", 2);
+    open.onupgradeneeded = () => {
+      if (!open.result.objectStoreNames.contains("s1")) {
+        open.result.createObjectStore("s1");
+      }
+    };
+    const db = await new Promise((resolve, reject) => {
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+
+    await new Promise((resolve, reject) => {
+      const transaction = db.transaction("s1", "readwrite");
+      transaction.objectStore("s1").put({ label: "plain" }, 1);
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error);
+    });
+
+    const transaction = db.transaction("s1", "readwrite");
+    const store = transaction.objectStore("s1");
+    const backlog = {};
+    for (let index = 0; index < 50000; index += 1) {
+      backlog["property" + index] = index;
+    }
+    store.put(backlog, 2);
+    store.put({ file }, 3);
+    const after = directory.getFileHandle("after.txt", { create: true });
+    await new Promise((resolve, reject) => {
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error);
+    });
+    await after;
+    db.close();
+  } catch (error) {
+    window.fileSystemCopyTraceError = String(
+      error && error.message ? error.message : error
+    );
+  }
+}
+
+run();
+</script>

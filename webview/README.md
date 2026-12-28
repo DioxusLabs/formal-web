@@ -53,6 +53,20 @@ provider shuts down. A local `cargo bench` run prints Criterion's change
 against the previous local run together with the per-frame distribution and
 process-tree memory summary.
 
+On macOS the monitor samples the process tree by running `ps`.  A Seatbelt
+sandbox that denies executing setuid binaries rejects `/bin/ps` with
+`Operation not permitted` even when its path is allowed; install a non-setuid
+signed copy ahead of `/bin` on `PATH` or run the benchmark outside the sandbox:
+
+```bash
+cp /bin/ps ~/.local/bin/ps
+chmod 755 ~/.local/bin/ps
+codesign --force --sign - ~/.local/bin/ps
+```
+
+The copy is enough because the monitor only samples processes owned by the same
+user.
+
 Build the helper executables in release mode first, then run the benchmark;
 `cargo bench` does not rebuild them. On macOS the default build uses V8,
 IOSurface, AVFoundation and the CoreVideo display link:

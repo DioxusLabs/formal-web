@@ -74,15 +74,23 @@ and "Spec Fidelity". This skill only supplies the spec text.
 
 ## Verify annotations
 
-`spec.mjs verify <path...>` scans Rust sources for spec URLs in doc comments
-and `// Step N:` step comments. It checks that each anchor exists and that
-each step comment matches the first words of the numbered spec step. An
-anchor defined in prose has no numbered steps: a definition that states how
-the item behaves (a getter or setter steps sentence, a "To …" algorithm, an
-attribute's "must return" sentence) must have that wording quoted in the
-function body, and `verify` reports a definition whose wording is missing. A
-concept that only declares a term or a state (no behavior sentence) is
-checked for existence only. It exits non-zero when it finds a mismatch.
+`spec.mjs verify <path...>` scans Rust sources and TLA+ modules (`.rs` and
+`.tla`) for spec URLs in comments and step comments. It checks that each
+anchor exists and that each step comment matches the numbered spec step. In
+Rust, doc comments carry the anchor and `// Step N:` comments are checked
+against the first words of the numbered spec step. An anchor defined in prose
+has no numbered steps: a definition that states how the item behaves (a getter
+or setter steps sentence, a "To …" algorithm, an attribute's "must return"
+sentence) must have that wording quoted in the function body, and `verify`
+reports a definition whose wording is missing. In TLA+, every spec URL in a
+`\*` line comment or `(* ... *)` block comment is checked for its anchor, and
+a `\* Step N:` comment is checked against every anchor the preceding definition
+links to. TLA+ comments quote fragments of steps rather than the whole step, so
+a quoted phrase must appear in the rendered step or its descendants; an
+ellipsis splits a quote into fragments that each must appear. A step comment
+that names another algorithm uses `\* Step N of <spec-url#anchor>: …`. A
+concept that only declares a term or a state (no behavior sentence) is checked
+for existence only. It exits non-zero when it finds a mismatch.
 
 `--changed` reports only issues on the lines `git diff <base>` adds or
 changes, so a task is checked for what it wrote without failing on older
@@ -101,6 +109,7 @@ either list.
 
 ```
 node scripts/spec.mjs verify content/src/dom/event.rs
+node scripts/spec.mjs verify verification/tla_specs/FileSystem.tla
 node scripts/spec.mjs verify content/src --refresh
 ```
 

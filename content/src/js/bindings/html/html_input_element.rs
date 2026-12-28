@@ -1,7 +1,9 @@
 type JsValue = <crate::js::Types as JsTypes>::JsValue;
 
 use crate::html::HTMLInputElement;
-use crate::webidl::bindings::{AttributeDef, InterfaceDefinition, OperationDef, WebIdlInterface};
+use crate::webidl::bindings::{
+    AttributeDef, InterfaceDefinition, OperationDef, WebIdlInterface, create_interface_instance,
+};
 
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
@@ -13,6 +15,19 @@ impl WebIdlInterface<crate::js::Types> for HTMLInputElement {
     }
 
     fn define_members(def: &mut InterfaceDefinition<crate::js::Types>) {
+        def.add_attribute(AttributeDef {
+            id: "files",
+            getter: get_files,
+            setter: None,
+            static_: false,
+            unforgeable: false,
+            promise_type: false,
+            legacy_lenient_this: false,
+            replaceable: false,
+            put_forwards: None,
+            legacy_lenient_setter: false,
+            exposed: None,
+        });
         def.add_attribute(AttributeDef {
             id: "type",
             getter: get_type,
@@ -196,4 +211,29 @@ fn set_value(
     };
     input.set_value(&value);
     Ok(undefined)
+}
+
+fn get_files(
+    this: &JsValue,
+    _args: &[JsValue],
+    ec: &mut dyn ExecutionContext<crate::js::Types>,
+) -> Completion<JsValue, crate::js::Types> {
+    let obj = crate::js::Types::value_as_object(this)
+        .ok_or_else(|| ec.new_type_error("expected object"))?;
+    let err = ec.new_type_error("expected HTMLInputElement");
+    let files = ec
+        .with_object_any(&obj)
+        .and_then(|data| {
+            data.downcast_ref::<HTMLInputElement>()
+                .map(|input| input.files())
+        })
+        .ok_or(err)?;
+    match files {
+        Some(files) => {
+            let object =
+                create_interface_instance::<crate::js::Types, crate::fileapi::FileList>(files, ec)?;
+            Ok(crate::js::Types::value_from_object(object))
+        }
+        None => Ok(ec.value_null()),
+    }
 }

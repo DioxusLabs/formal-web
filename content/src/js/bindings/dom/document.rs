@@ -103,8 +103,60 @@ impl WebIdlInterface<crate::js::Types> for Document {
 
         // §3.7.6: Regular attributes
         def.add_attribute(AttributeDef {
+            id: "head",
+            getter: get_head,
+            setter: None,
+            static_: false,
+            unforgeable: false,
+            promise_type: false,
+            legacy_lenient_this: false,
+            replaceable: false,
+            put_forwards: None,
+            legacy_lenient_setter: false,
+            exposed: None,
+        });
+        def.add_attribute(AttributeDef {
             id: "body",
             getter: get_body,
+            setter: None,
+            static_: false,
+            unforgeable: false,
+            promise_type: false,
+            legacy_lenient_this: false,
+            replaceable: false,
+            put_forwards: None,
+            legacy_lenient_setter: false,
+            exposed: None,
+        });
+        def.add_attribute(AttributeDef {
+            id: "characterSet",
+            getter: get_character_set,
+            setter: None,
+            static_: false,
+            unforgeable: false,
+            promise_type: false,
+            legacy_lenient_this: false,
+            replaceable: false,
+            put_forwards: None,
+            legacy_lenient_setter: false,
+            exposed: None,
+        });
+        def.add_attribute(AttributeDef {
+            id: "charset",
+            getter: get_character_set,
+            setter: None,
+            static_: false,
+            unforgeable: false,
+            promise_type: false,
+            legacy_lenient_this: false,
+            replaceable: false,
+            put_forwards: None,
+            legacy_lenient_setter: false,
+            exposed: None,
+        });
+        def.add_attribute(AttributeDef {
+            id: "inputEncoding",
+            getter: get_character_set,
             setter: None,
             static_: false,
             unforgeable: false,
@@ -333,6 +385,30 @@ fn create_comment(
     })?;
     let obj = resolve_or_create_text_node_object(document, node_id, ec)?;
     Ok(crate::js::Types::value_from_object(obj))
+}
+
+fn get_head(
+    this: &JsValue,
+    _: &[JsValue],
+    ec: &mut dyn ExecutionContext<crate::js::Types>,
+) -> Completion<JsValue, crate::js::Types> {
+    let node_id = try_with_document(this, ec, |document, _ec| document.head())?;
+    match node_id {
+        Some(node_id) => {
+            let obj = resolve_element_object(node_id, ec)?;
+            Ok(crate::js::Types::value_from_object(obj))
+        }
+        None => Ok(ec.value_null()),
+    }
+}
+
+fn get_character_set(
+    this: &JsValue,
+    _: &[JsValue],
+    ec: &mut dyn ExecutionContext<crate::js::Types>,
+) -> Completion<JsValue, crate::js::Types> {
+    let encoding = try_with_document(this, ec, |document, _ec| document.character_set())?;
+    Ok(ec.value_from_string(ec.js_string_from_str(encoding)))
 }
 
 fn get_body(

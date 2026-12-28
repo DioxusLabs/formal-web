@@ -2,8 +2,8 @@ type JsValue = <crate::js::Types as JsTypes>::JsValue;
 
 use crate::dom::{DOMException, Element};
 use crate::html::{
-    HTMLAnchorElement, HTMLCanvasElement, HTMLElement, HTMLIFrameElement, HTMLImageElement,
-    HTMLInputElement, HTMLMediaElement, HTMLVideoElement,
+    HTMLAnchorElement, HTMLBodyElement, HTMLCanvasElement, HTMLElement, HTMLIFrameElement,
+    HTMLImageElement, HTMLInputElement, HTMLMediaElement, HTMLVideoElement,
 };
 use crate::js::bindings::html::global_event_handlers::define_global_event_handlers;
 use crate::js::platform_objects::{
@@ -233,6 +233,9 @@ pub(crate) fn try_with_element_ref<R>(
         }
         if let Some(html_element) = data.downcast_ref::<HTMLElement>() {
             return Ok(f(&html_element.element));
+        }
+        if let Some(body) = data.downcast_ref::<HTMLBodyElement>() {
+            return Ok(f(&body.html_element.element));
         }
         if let Some(html_anchor_element) = data.downcast_ref::<HTMLAnchorElement>() {
             return Ok(f(&html_anchor_element.html_element.element));
@@ -500,6 +503,13 @@ fn class_list_value(
     if let Some(html_el) = data.downcast_ref::<HTMLElement>() {
         return Ok(html_el.element.get_attribute("class").unwrap_or_default());
     }
+    if let Some(body) = data.downcast_ref::<HTMLBodyElement>() {
+        return Ok(body
+            .html_element
+            .element
+            .get_attribute("class")
+            .unwrap_or_default());
+    }
     if let Some(media) = data.downcast_ref::<HTMLMediaElement>() {
         return Ok(media
             .html_element
@@ -578,6 +588,8 @@ fn class_list_set_value(
             set_class(el);
         } else if let Some(html_el) = data.downcast_ref::<HTMLElement>() {
             set_class(&html_el.element);
+        } else if let Some(body) = data.downcast_ref::<HTMLBodyElement>() {
+            set_class(&body.html_element.element);
         } else if let Some(media) = data.downcast_ref::<HTMLMediaElement>() {
             set_class(&media.html_element.element);
         } else if let Some(video) = data.downcast_ref::<HTMLVideoElement>() {

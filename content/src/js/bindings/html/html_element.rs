@@ -6,8 +6,9 @@ type Types = crate::js::Types;
 
 use crate::dom::Element;
 use crate::html::{
-    HTMLAnchorElement, HTMLCanvasElement, HTMLElement, HTMLIFrameElement, HTMLImageElement,
-    HTMLInputElement, HTMLMediaElement, HTMLVideoElement, inline_style_properties_for_element,
+    HTMLAnchorElement, HTMLBodyElement, HTMLCanvasElement, HTMLElement, HTMLIFrameElement,
+    HTMLImageElement, HTMLInputElement, HTMLMediaElement, HTMLVideoElement,
+    inline_style_properties_for_element,
 };
 use crate::webidl::bindings::{AttributeDef, InterfaceDefinition, OperationDef, WebIdlInterface};
 
@@ -111,6 +112,10 @@ fn click_method(
         data.downcast_ref::<HTMLElement>()
             .cloned()
             .or_else(|| {
+                data.downcast_ref::<HTMLBodyElement>()
+                    .map(|body| body.html_element.clone())
+            })
+            .or_else(|| {
                 data.downcast_ref::<HTMLAnchorElement>()
                     .map(|anchor| anchor.html_element.clone())
             })
@@ -149,6 +154,9 @@ fn try_with_html_element_ref<R>(
     if let Some(data) = ec.with_object_any(&obj) {
         if let Some(html_element) = data.downcast_ref::<HTMLElement>() {
             return Ok(f(html_element));
+        }
+        if let Some(body) = data.downcast_ref::<HTMLBodyElement>() {
+            return Ok(f(&body.html_element));
         }
         if let Some(anchor) = data.downcast_ref::<HTMLAnchorElement>() {
             return Ok(f(&anchor.html_element));
@@ -446,6 +454,13 @@ fn element_style_attribute(
                 .get_attribute("style")
                 .unwrap_or_default(),
         )
+    } else if let Some(el) = data.downcast_ref::<HTMLBodyElement>() {
+        Some(
+            el.html_element
+                .element
+                .get_attribute("style")
+                .unwrap_or_default(),
+        )
     } else if let Some(el) = data.downcast_ref::<HTMLImageElement>() {
         Some(
             el.html_element
@@ -511,6 +526,13 @@ fn set_element_style_attribute(
             elem.set_attribute("style", value);
         }
     } else if let Some(el) = data.downcast_ref::<HTMLInputElement>() {
+        let elem = &el.html_element.element;
+        if value.is_empty() {
+            elem.remove_attribute("style");
+        } else {
+            elem.set_attribute("style", value);
+        }
+    } else if let Some(el) = data.downcast_ref::<HTMLBodyElement>() {
         let elem = &el.html_element.element;
         if value.is_empty() {
             elem.remove_attribute("style");

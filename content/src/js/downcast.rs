@@ -6,10 +6,11 @@
 use crate::dom::{
     AbortController, AbortSignal, Document, Element, Event, EventTarget, HasEvent, Node,
 };
+use crate::fileapi::FileReader;
 use crate::html::{
-    CanvasRenderingContext2D, DedicatedWorkerGlobalScope, HTMLAnchorElement, HTMLCanvasElement,
-    HTMLElement, HTMLIFrameElement, HTMLImageElement, HTMLInputElement, HTMLMediaElement,
-    HTMLVideoElement, MessageEvent, MessagePort, OffscreenCanvas,
+    CanvasRenderingContext2D, DedicatedWorkerGlobalScope, HTMLAnchorElement, HTMLBodyElement,
+    HTMLCanvasElement, HTMLElement, HTMLIFrameElement, HTMLImageElement, HTMLInputElement,
+    HTMLMediaElement, HTMLVideoElement, MessageEvent, MessagePort, OffscreenCanvas,
     OffscreenCanvasRenderingContext2D, PageTransitionEvent, Window, Worker, WorkerGlobalScope,
 };
 use crate::indexeddb::{
@@ -82,6 +83,11 @@ fn with_platform_event_target_mut<R>(
         html_element.element.node.event_target
     );
     target!(
+        HTMLBodyElement,
+        body,
+        body.html_element.element.node.event_target
+    );
+    target!(
         HTMLAnchorElement,
         anchor,
         anchor.html_element.element.node.event_target
@@ -121,6 +127,7 @@ fn with_platform_event_target_mut<R>(
         return Some(f(target_value));
     }
     target!(MessagePort, port, port.event_target);
+    target!(FileReader, reader, reader.event_target);
     target!(IdbRequest, request, request.event_target);
     target!(IdbOpenDBRequest, request, request.request.event_target);
     target!(IdbDatabase, database, database.event_target);
@@ -159,6 +166,11 @@ fn with_platform_reflector_slot_mut<R>(
         HTMLElement,
         html_element,
         html_element.element.node.event_target
+    );
+    slot!(
+        HTMLBodyElement,
+        body,
+        body.html_element.element.node.event_target
     );
     slot!(
         HTMLAnchorElement,
@@ -200,6 +212,7 @@ fn with_platform_reflector_slot_mut<R>(
         return Some(f(&mut target_value.reflector));
     }
     slot!(MessagePort, port, port.event_target);
+    slot!(FileReader, reader, reader.event_target);
     slot!(IdbRequest, request, request.event_target);
     slot!(IdbOpenDBRequest, request, request.request.event_target);
     slot!(IdbDatabase, database, database.event_target);
@@ -419,6 +432,8 @@ pub(crate) fn event_target_from_js_object(
             Some(element.node.event_target.clone())
         } else if let Some(html_element) = data.downcast_ref::<HTMLElement>() {
             Some(html_element.element.node.event_target.clone())
+        } else if let Some(body) = data.downcast_ref::<HTMLBodyElement>() {
+            Some(body.html_element.element.node.event_target.clone())
         } else if let Some(anchor) = data.downcast_ref::<HTMLAnchorElement>() {
             Some(anchor.html_element.element.node.event_target.clone())
         } else if let Some(canvas) = data.downcast_ref::<HTMLCanvasElement>() {
@@ -443,6 +458,8 @@ pub(crate) fn event_target_from_js_object(
             )
         } else if let Some(node) = data.downcast_ref::<Node>() {
             Some(node.event_target.clone())
+        } else if let Some(reader) = data.downcast_ref::<FileReader>() {
+            Some(reader.event_target.clone())
         } else if let Some(port) = data.downcast_ref::<MessagePort>() {
             Some(port.event_target.clone())
         } else if let Some(request) = data.downcast_ref::<IdbRequest>() {

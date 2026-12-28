@@ -1,0 +1,53 @@
+# content/src/fileapi — File API
+
+Implements <https://w3c.github.io/FileAPI/>.  A `BlobData` holds the Blob's
+`type` and its associated byte sequence; a file-backed byte-sequence part
+carries the `FileReference` snapshot state of the entry version it names,
+whose bytes stay in net.  `slice()` splits the byte sequence without reading
+bytes, so slicing a `File` from `getFile()` keeps the reference and its
+snapshot version.  Reading a reference in net fails with `NotReadableError`
+when the entry is gone or its version changed.
+
+`Blob.stream()` creates a byte `ReadableStream`; memory-only blobs enqueue
+their bytes locally, while referenced blobs register the stream id in
+`filesystem/realm.rs` and request each bounded chunk from net as the stream
+pulls (or after each chunk for `text()`/`arrayBuffer()`/`bytes()` and
+`FileReader`), with net delivering each chunk as a
+`FileSystemTask::StreamChunk` task and then closing the stream with
+`FileSystemTask::StreamClose`.  Net holds a shared lock on each file entry it
+reads for the duration of the read, released at the last chunk, on error, on
+cancellation, or when the environment is released.  `text()`/
+`arrayBuffer()`/`bytes()` read a memory blob directly and a referenced blob
+through one get stream request; `FileReader` queues each event as a file reading task for both a memory blob
+and a referenced blob (the net task delivers the bytes, then the event tasks
+fire).  `FileReaderSync` uses the
+synchronous request channel because its caller is blocked on a dedicated
+worker thread.  Blob and File serialization carries
+memory parts as bytes and referenced parts as signed references; Indexed
+Database's put copies each referenced range through net's file system manager
+so the stored value survives later changes to the file.
+
+`URL.createObjectURL` stores the blob in the realm's blob URL store and
+returns `blob:<origin>/<uuid>`; the content fetch path resolves such URLs
+(memory blobs directly, referenced blobs through net's asynchronous blob
+fetch, which content awaits without blocking), and `revokeObjectURL` removes
+the entry.  Worker constructors hand a referenced blob script to the worker
+agent, which reads it through the same net fetch.
+
+## Remaining work
+
+- The blob URL store lives on each realm's `GlobalScope`, not in a
+  user-agent-wide store, so another realm cannot look up or revoke the
+  creator's entry.
+- A `blob:` navigation fetch (popup, iframe, link, reload) is not resolved
+  through the realm's blob URL store: the user agent hands the navigation to
+  the net backend, which has no blob lookup.  Navigation needs a content-side
+  lookup for the blob URL entry; an in-memory blob's bytes exist only in that
+  content process, so net cannot read them without asking content, and the
+  entry must stay alive for the pending fetch.
+- A referenced blob fetch sends the serialized blob to net, so revoking the
+  blob URL does not cancel a fetch that is already pending.
+- `HTMLInputElement.files` returns an empty `FileList`; no file-selection
+  flow populates it.
+- `textStream()` pipes through `TextDecoderStream` but the decoder's
+  constructor options are not verified by any test.

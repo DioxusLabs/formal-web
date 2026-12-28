@@ -29,6 +29,13 @@ compiled on Apple).
 The root build prebuilds `formal-web-net` with the platform default backend
 (see `build.rs`).
 
+## File System storage
+
+The file system manager runs in `net/src/filesystem/` on its own manager
+thread, with one queue per storage key feeding its own worker pool instance.
+Its on-disk layout, signed locators, lock invariants, queue and Indexed
+Database copy path are documented in `net/src/filesystem/README.md`.
+
 ### Session partitioning by event loop
 
 Each backend keeps one session per
@@ -75,8 +82,10 @@ tasks through its command channel; it never opens a database file.
 The net main loop forwards Indexed Database messages to a dedicated manager
 thread (`IndexedDbHandle`), which owns the parallel state and never blocks: it
 runs the spec algorithms, sends tasks to content, and dispatches blocking
-SQLite work to a worker pool (`pool.rs`, `operations.rs`).  Parallel state is
-keyed by `IdbStateId` — the content factory's UUID plus an id from the content
+SQLite work to its worker pool instance (`thread_pool.rs`, `indexeddb/pool.rs`,
+`indexeddb/operations.rs`).  Each subsystem that dispatches blocking work owns
+a separate `ThreadPool` instance; the pool implementation is shared, the
+worker threads are not.  Parallel state is keyed by `IdbStateId` — the content factory's UUID plus an id from the content
 process's shared counter — so two realms' open requests, requests, connections
 and transactions never collide.  Finished open requests, connections,
 transactions and requests are removed from the manager's maps, and connections

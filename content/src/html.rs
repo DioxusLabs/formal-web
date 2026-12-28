@@ -25,6 +25,7 @@ pub(crate) mod event_handler;
 pub(crate) mod event_loop;
 mod global_scope;
 mod html_anchor_element;
+mod html_body_element;
 mod html_dom_tree;
 mod html_element;
 pub(crate) mod html_iframe_element;
@@ -39,6 +40,7 @@ mod location;
 pub(crate) mod message_event;
 pub(crate) mod messageport;
 mod navigator;
+pub(crate) use navigator::Navigator;
 pub(crate) mod page_transition_event;
 pub(crate) mod sandboxing;
 pub(crate) mod spin_the_event_loop;
@@ -54,7 +56,7 @@ use blitz_dom::{BaseDocument, DocumentConfig};
 use ipc::IpcSender;
 use ipc_messages::content::{
     BrowsingContextCreationKind, BrowsingContextCreationRequest, DocumentId, Event as ContentEvent,
-    FrameId, NavigableId, NavigateRequest, NavigationId, UserNavigationInvolvement,
+    EventLoopId, FrameId, NavigableId, NavigateRequest, NavigationId, UserNavigationInvolvement,
 };
 
 pub(crate) use activation_behavior::ActivationBehavior;
@@ -71,6 +73,7 @@ pub(crate) use global_scope::TimerHandler;
 pub(crate) use global_scope::{MediaPipelineRegistry, NewDocumentRegistry, VideoPaintRegistry};
 
 pub use html_anchor_element::HTMLAnchorElement;
+pub use html_body_element::HTMLBodyElement;
 pub(crate) use html_dom_tree::{
     run_dom_post_connection_steps_for_document, run_dom_removing_steps_for_document,
 };
@@ -618,6 +621,7 @@ pub(crate) fn create_a_new_realm(
                 if let Some(event_loop_id) = event_loop_id {
                     global_scope.set_event_loop_id(event_loop_id);
                 }
+                global_scope.set_file_system_environment_id(EventLoopId::new());
                 if let Some(content_command_sender) = content_command_sender {
                     global_scope.set_content_command_sender(content_command_sender);
                 }

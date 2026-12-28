@@ -32,23 +32,363 @@ const SKIP_DIRECTORIES = new Set([
   ".agents",
 ]);
 
-/** Every Rust file under a path (a directory or a single file). */
-async function collectRustFiles(path) {
+/** Every Rust or TLA+ source file under a path (a directory or a single file). */
+async function collectSourceFiles(path) {
   const entries = await readdir(path, { withFileTypes: true }).catch(() => null);
   if (entries === null) {
-    return path.endsWith(".rs") ? [path] : [];
+    return path.endsWith(".rs") || path.endsWith(".tla") ? [path] : [];
   }
 
   const files = [];
   for (const entry of entries) {
     if (entry.isDirectory()) {
       if (SKIP_DIRECTORIES.has(entry.name)) continue;
-      files.push(...(await collectRustFiles(join(path, entry.name))));
-    } else if (entry.isFile() && entry.name.endsWith(".rs")) {
+      files.push(...(await collectSourceFiles(join(path, entry.name))));
+    } else if (
+      entry.isFile() &&
+      (entry.name.endsWith(".rs") || entry.name.endsWith(".tla"))
+    ) {
       files.push(join(path, entry.name));
     }
   }
   return files;
+}
+
+const TLA_DECLARATION_PATTERN =
+  /^([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*==/;
+const SPEC_URL_PATTERN = /<?(https?:\/\/[^\s<>]+)>?/g;
+const TLA_STEP_PATTERN =
+  /^\s*(?:Step|step)\s+([0-9]+(?:\.[0-9]+)*)\s*[:,]\s*(.*)$/;
+const TLA_FOREIGN_STEP_PATTERN =
+  /^\s*(?:Step|step)\s+([0-9]+(?:\.[0-9]+)*)\s+of\s+<?(https?:\/\/[^>\s]+)>?\s*:\s*(.*)$/;
+
+/** Strip trailing punctuation from a URL found in prose. */
+function trimSpecUrl(url) {
+  return url.replace(/[.,;:]+$/, "").replace(/\)+$/, "");
+}
+
+/**
+ * Split a TLA+ file into its `\*` line comments and `(* ... *)` block
+ * comments, keyed by zero-based line index. A comment segment is only record
+ * text outside string literals.
+ */
+function tlaCommentsByLine(lines) {
+  const comments = lines.map(() => []);
+  let inBlock = false;
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    let position = 0;
+    let lineComment = false;
+
+    while (position < line.length) {
+      if (inBlock) {
+        const end = line.indexOf("*)", position);
+        if (end === -1) {
+          comments[index].push(line.slice(position));
+          position = line.length;
+        } else {
+          comments[index].push(line.slice(position, end));
+          inBlock = false;
+          // A `\*` line comment can follow the closing `*)` on the same line.
+          const rest = line.slice(end + 2);
+          if (rest.trimStart().startsWith("\\*")) {
+            const commentStart = line.indexOf("\\*", end + 2);
+            comments[index].push(line.slice(commentStart + 2));
+            lineComment = true;
+          }
+          position = end + 2;
+          if (lineComment) break;
+        }
+        continue;
+      }
+
+      const character = line[position];
+      if (character === '"') {
+        position += 1;
+        while (position < line.length && line[position] !== '"') {
+          position += line[position] === "\\" ? 2 : 1;
+        }
+        position += 1;
+        continue;
+      }
+      if (character === "\\" && line[position + 1] === "*") {
+        comments[index].push(line.slice(position + 2));
+        break;
+      }
+      if (character === "(" && line[position + 1] === "*") {
+        position += 2;
+        inBlock = true;
+        continue;
+      }
+      position += 1;
+    }
+  }
+
+  return comments;
+}
+
+/** The spec URLs with anchors in one comment line, with their column offsets. */
+function tlaCommentAnchors(comment) {
+  const anchors = [];
+  SPEC_URL_PATTERN.lastIndex = 0;
+  let match;
+  while ((match = SPEC_URL_PATTERN.exec(comment)) !== null) {
+    const rawUrl = trimSpecUrl(match[1]);
+    const fragmentIndex = rawUrl.lastIndexOf("#");
+    if (fragmentIndex === -1 || fragmentIndex === rawUrl.length - 1) continue;
+    anchors.push({
+      url: rawUrl.slice(0, fragmentIndex),
+      anchor: rawUrl.slice(fragmentIndex + 1),
+      start: match.index,
+      end: match.index + match[0].length,
+    });
+  }
+  return anchors;
+}
+
+/** The text of a TLA+ step comment continued over comment-only lines. */
+function collectTlaStepText(lines, startIndex, firstLine) {
+  const parts = [firstLine.trim()];
+  let index = startIndex + 1;
+  for (; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (line.trim() === "") break;
+    const trimmedStart = line.trimStart();
+    if (!trimmedStart.startsWith("\\*")) break;
+    const comment = trimmedStart.slice(2).trim();
+    if (TLA_STEP_PATTERN.test(comment)) break;
+    if (comment.startsWith("Discrepancy:") || comment.startsWith("Note:")) break;
+    if (comment !== "") parts.push(comment);
+  }
+  return { text: parts.join(" "), lastIndex: index - 1 };
+}
+
+/**
+ * Parse a TLA+ module's comment blocks into spec anchor records and their
+ * step comments.  TLA+ comments quote fragments of spec steps rather than the
+ * whole step, so the caller compares them with the fragment rule.
+ */
+function parseTlaAnchors(file, source) {
+  const lines = source.split("\n");
+  const comments = tlaCommentsByLine(lines);
+  const records = [];
+  const recordsByLine = new Map();
+
+  for (let index = 0; index < lines.length; index += 1) {
+    for (const comment of comments[index]) {
+      for (const anchor of tlaCommentAnchors(comment)) {
+        const record = {
+          file,
+          line: index + 1,
+          kind: "tla",
+          anchor: anchor.anchor,
+          url: anchor.url,
+          steps: [],
+          endLine: index + 1,
+          bodyCommentBlocks: [],
+        };
+        records.push(record);
+        recordsByLine.set(`${index}:${anchor.start}`, record);
+      }
+    }
+  }
+
+  // Each operator definition owns the contiguous comment block immediately
+  // above it and its body, up to the next definition.
+  const declarationLines = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    if (TLA_DECLARATION_PATTERN.test(lines[index])) {
+      declarationLines.push(index);
+    }
+  }
+  const declarations = declarationLines.map((declarationLine) => {
+    let preambleStart = declarationLine;
+    while (
+      preambleStart > 0 &&
+      lines[preambleStart - 1].trimStart().startsWith("\\*")
+    ) {
+      preambleStart -= 1;
+    }
+    return { declarationLine, preambleStart };
+  });
+
+  for (let declarationIndex = 0; declarationIndex < declarations.length; declarationIndex += 1) {
+    const { declarationLine, preambleStart } = declarations[declarationIndex];
+    const nextDeclaration =
+      declarations[declarationIndex + 1]?.preambleStart ?? lines.length;
+
+    const declarationAnchors = [];
+    for (let index = preambleStart; index < declarationLine; index += 1) {
+      for (const comment of comments[index]) {
+        for (const anchor of tlaCommentAnchors(comment)) {
+          const record = recordsByLine.get(`${index}:${anchor.start}`);
+          if (
+            record &&
+            !declarationAnchors.some(
+              (existing) =>
+                existing.url === record.url &&
+                existing.anchor === record.anchor
+            )
+          ) {
+            declarationAnchors.push(record);
+          }
+        }
+      }
+    }
+    const primaryRecord = declarationAnchors[0] ?? null;
+    const declarationCandidates = declarationAnchors.map((record) => ({
+      url: record.url,
+      anchor: record.anchor,
+    }));
+
+    for (let index = preambleStart; index < nextDeclaration; index += 1) {
+      for (const comment of comments[index]) {
+        const anchors = tlaCommentAnchors(comment);
+        for (const anchor of anchors) {
+          const record = recordsByLine.get(`${index}:${anchor.start}`);
+          if (!record) continue;
+          const afterUrl = comment.slice(anchor.end);
+          const attached = /\b[Ss]tep\s+([0-9]+(?:\.[0-9]+)*)\s*[:,]\s*/i.exec(
+            afterUrl
+          );
+          if (attached) {
+            const collected = collectTlaStepText(
+              lines,
+              index,
+              afterUrl.slice(attached.index + attached[0].length)
+            );
+            record.steps.push({
+              line: index + 1,
+              number: attached[1],
+              text: collected.text,
+              anchors: [{ url: record.url, anchor: record.anchor }],
+            });
+          }
+        }
+
+        const foreignMatch = TLA_FOREIGN_STEP_PATTERN.exec(comment);
+        if (foreignMatch && primaryRecord) {
+          const rawUrl = trimSpecUrl(foreignMatch[2]);
+          const fragmentIndex = rawUrl.lastIndexOf("#");
+          if (fragmentIndex > 0 && fragmentIndex < rawUrl.length - 1) {
+            const collected = collectTlaStepText(lines, index, foreignMatch[3]);
+            primaryRecord.steps.push({
+              line: index + 1,
+              number: foreignMatch[1],
+              text: collected.text,
+              anchors: [
+                {
+                  url: rawUrl.slice(0, fragmentIndex),
+                  anchor: rawUrl.slice(fragmentIndex + 1),
+                },
+              ],
+            });
+          }
+          continue;
+        }
+
+        const stepMatch = TLA_STEP_PATTERN.exec(comment);
+        if (stepMatch && primaryRecord) {
+          const collected = collectTlaStepText(lines, index, stepMatch[2]);
+          primaryRecord.steps.push({
+            line: index + 1,
+            number: stepMatch[1],
+            text: collected.text,
+            anchors: declarationCandidates,
+          });
+        }
+      }
+    }
+  }
+
+  return { records, foreignSteps: [] };
+}
+
+/** The first quoted fragment of a TLA+ step comment. */
+function extractFirstQuotedText(comment) {
+  const trimmed = comment.trim();
+  if (!trimmed.startsWith('"')) return null;
+  const end = trimmed.indexOf('"', 1);
+  return end === -1 ? trimmed.slice(1) : trimmed.slice(1, end);
+}
+
+/** Compare a TLA+ step comment's quoted fragment with the rendered step. */
+function compareTlaStepAgainstAnchor($, anchor, step) {
+  const stepMap = collectStepsForAnchor($, anchor);
+  if (stepMap.size === 0) return null;
+  const variants = stepMap.get(step.number) ?? [];
+  const descendants = [];
+  for (const [number, values] of stepMap) {
+    if (number.startsWith(`${step.number}.`)) descendants.push(...values);
+  }
+  if (variants.length === 0 && descendants.length === 0) {
+    return { message: `step ${step.number} not found in the spec algorithm` };
+  }
+  const quoted = extractFirstQuotedText(step.text);
+  if (quoted === null) return null;
+  const allRendered = [...variants, ...descendants];
+  // A TLA+ comment may abbreviate a long quote with an ellipsis; each quoted
+  // piece must still appear in one of the step's rendered variants.
+  const quotedPieces = quoted.split(/(?:\.\.\.|…)/).filter(
+    (piece) => normalize(piece).length > 0
+  );
+  const pieceAppears = (piece) => {
+    const normalizedQuoted = normalize(piece);
+    const squashedQuoted = squash(piece);
+    return allRendered.some((rendered) => {
+      const normalizedRendered = normalize(rendered);
+      const squashedRendered = squash(rendered);
+      if (!normalizedQuoted) return true;
+      if (
+        normalizedRendered.includes(normalizedQuoted) ||
+        squashedRendered.includes(squashedQuoted)
+      ) {
+        return true;
+      }
+      return (
+        (normalizedRendered.length >= 12 &&
+          normalizedQuoted.includes(normalizedRendered)) ||
+        (squashedRendered.length >= 12 &&
+          squashedQuoted.includes(squashedRendered))
+      );
+    });
+  };
+  const found = quotedPieces.every(pieceAppears);
+  if (!found) {
+    return {
+      message: `step ${step.number} quoted text not found in the spec`,
+      expected: allRendered[0],
+      actual: step.text,
+    };
+  }
+  return null;
+}
+
+/** Compare a TLA+ step against every anchor its declaration links to. */
+async function compareTlaStep(record, step, documents, options) {
+  const candidates = step.anchors ?? [
+    { url: record.url, anchor: record.anchor },
+  ];
+  let firstIssue = null;
+  for (const candidate of candidates) {
+    const $ = await loadDocument(candidate.url, documents, options);
+    if ($ === null) continue;
+    const issue = compareTlaStepAgainstAnchor($, candidate.anchor, step);
+    if (issue === null) return null;
+    if (
+      firstIssue === null ||
+      (firstIssue.message.includes("not found") &&
+        !issue.message.includes("not found"))
+    ) {
+      firstIssue = issue;
+    }
+  }
+  return (
+    firstIssue ?? {
+      message: `step ${step.number} not found in the spec algorithm`,
+    }
+  );
 }
 
 /**
@@ -677,14 +1017,16 @@ function compareStep($, anchor, step) {
 export async function verifyPaths(paths, options = {}) {
   const files = [];
   for (const path of paths) {
-    files.push(...(await collectRustFiles(path)));
+    files.push(...(await collectSourceFiles(path)));
   }
 
   const records = [];
   const foreignSteps = [];
   for (const file of files) {
     const source = await readFile(file, "utf-8");
-    const parsed = parseAnchors(file, source);
+    const parsed = file.endsWith(".tla")
+      ? parseTlaAnchors(file, source)
+      : parseAnchors(file, source);
     records.push(...parsed.records);
     foreignSteps.push(...parsed.foreignSteps);
   }
@@ -760,7 +1102,10 @@ export async function verifyPaths(paths, options = {}) {
     }
     for (const step of record.steps) {
       checkedSteps += 1;
-      const issue = compareStep($, record.anchor, step);
+      const issue =
+        record.kind === "tla"
+          ? await compareTlaStep(record, step, documents, options)
+          : compareStep($, record.anchor, step);
       if (issue && inScope(changed, step.line, record)) {
         issues.push({ file: record.file, line: step.line, anchor: record.anchor, ...issue });
       }

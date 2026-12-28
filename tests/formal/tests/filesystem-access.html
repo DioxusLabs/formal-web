@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>File System chunked streams, sync access, and removal</title>
+<link rel="help" href="https://fs.spec.whatwg.org/">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+'use strict';
+
+function expectedByte(index) {
+  return (index * 31 + 7) & 0xff;
+}
+
+function expectedHash(length) {
+  let hash = 2166136261;
+  for (let index = 0; index < length; index++) {
+    hash ^= expectedByte(index);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  return hash;
+}
+
+function hashBytes(bytes) {
+  let hash = 2166136261;
+  for (const byte of bytes) {
+    hash ^= byte;
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  return hash;
+}
+
+promise_test(async () => {
+  const root = await navigator.storage.getDirectory();
+  const handle = await root.getFileHandle('chunked.bin', {create: true});
+  const length = 150000;
+  const bytes = new Uint8Array(length);
+  for (let index = 0; index < length; index++) {
+    bytes[index] = expectedByte(index);
+  }
+  const writable = await handle.createWritable();
+  await writable.write(bytes);
+  await writable.close();
+
+  const file = await handle.getFile();
+  assert_equals(file.size, length);
+  const reader = file.stream().getReader();
+  const chunks = [];
+  for (;;) {
+    const {done, value} = await reader.read();
+    if (done) {
+      break;
+    }
+    chunks.push(value);
+  }
+  assert_true(chunks.length > 1, 'the file stream delivers bounded chunks');
+  const joined = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    joined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  assert_equals(offset, length);
+  assert_equals(hashBytes(joined), expectedHash(length));
+}, 'Blob.stream() reads a file entry in chunks');
+
+promise_test(async () => {
+  const root = await navigator.storage.getDirectory();
+  const handle = await root.getFileHandle('cancelled.bin', {create: true});
+  const writable = await handle.createWritable();
+  await writable.write(new Uint8Array(150000).fill(9));
+  await writable.close();
+  const file = await handle.getFile();
+  const reader = file.stream().getReader();
+  const first = await reader.read();
+  assert_false(first.done);
+  await reader.cancel();
+  await reader.closed;
+}, 'Cancelling a file stream releases its read');
+
+promise_test(async () => {
+  const root = await navigator.storage.getDirectory();
+  const handle = await root.getFileHandle('sync.bin', {create: true});
+  const worker = new Worker('/__formal__/filesystem-worker.js');
+  try {
+    const message = await new Promise((resolve, reject) => {
+      worker.onmessage = (event) => resolve(event.data);
+      worker.onerror = (event) => reject(new Error(event.message));
+    });
+    assert_equals(message.error, undefined);
+    assert_equals(message.readCount, 4);
+    assert_array_equals(message.read, [1, 2, 3, 4]);
+    assert_equals(message.size, 3);
+    assert_array_equals(message.stored, [1, 5, 6]);
+  } finally {
+    worker.terminate();
+  }
+  const file = await handle.getFile();
+  let text = new Uint8Array(await file.arrayBuffer());
+  assert_array_equals(Array.from(text), [1, 5, 6]);
+}, 'Sync access handle writes, truncates, flushes and closes in a worker');
+
+promise_test(async () => {
+  const root = await navigator.storage.getDirectory();
+  const handle = await root.getFileHandle('remove-me.txt', {create: true});
+  const writable = await handle.createWritable();
+  await writable.write('gone');
+  await writable.close();
+  await root.removeEntry('remove-me.txt');
+  const names = [];
+  for await (const name of root.keys()) {
+    names.push(name);
+  }
+  assert_false(names.includes('remove-me.txt'));
+  await handle.getFile().then(
+    () => assert_unreached('removed file is still readable'),
+    (error) => assert_equals(error.name, 'NotFoundError'),
+  );
+}, 'Removing an entry deletes it and drops it from iteration');
+</script>

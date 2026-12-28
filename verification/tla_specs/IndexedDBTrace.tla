@@ -193,6 +193,28 @@ ExecuteRequestTrace ==
     /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
                     promises, dispatchingTasks, transactionCount >>
 
+CopyRequestedTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "CopyRequested"
+    /\ Len(CurrentArgs) = 1
+    /\ Base!CopyRequested(EventArg(1))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
+                    promises, dispatchingTasks, transactionCount >>
+
+CopyBytesDeliveredTrace ==
+    /\ trace_index \in 1..TraceLength
+    /\ CurrentEvent = "CopyBytesDelivered"
+    /\ Len(CurrentArgs) = 2
+    /\ Base!CopyBytesDelivered(EventArg(1), EventArg(2))
+    /\ Advance
+    /\ UNCHANGED tx_alias
+    /\ UNCHANGED storageKeyOf
+    /\ UNCHANGED << idbOpenRequests, idbDatabases, idbTransactions, idbRequests,
+                    promises, dispatchingTasks, transactionCount >>
+
 HeadMessage ==
     IF parallelQueue = <<>> THEN [type |-> ""] ELSE Head(parallelQueue)
 
@@ -619,6 +641,7 @@ SidesAgreeWhenSettled == Base!SidesAgreeWhenSettled
 RequestObjectsAgree == Base!RequestObjectsAgree
 NoPendingRequestAfterChangesWritten == Base!NoPendingRequestAfterChangesWritten
 NoStuckWork == Base!NoStuckWork
+CopyPairingWellFormed == Base!CopyPairingWellFormed
 
 Done ==
     /\ trace_index > TraceLength
@@ -642,6 +665,8 @@ Next ==
     \/ AsynchronouslyExecuteRequestAgainTrace
     \/ DispatchExecuteRequestTrace
     \/ ExecuteRequestTrace
+    \/ CopyRequestedTrace
+    \/ CopyBytesDeliveredTrace
     \/ AddToConnectionQueueTrace
     \/ CreateTransactionTrace
     \/ UpdateParallelStoreAndIndexSetsTrace

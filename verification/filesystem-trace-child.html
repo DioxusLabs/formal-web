@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>File System trace child</title>
+<script>
+(async () => {
+  try {
+    const directory = await navigator.storage.getDirectory();
+    const handle = await directory.getFileHandle("child.txt", { create: true });
+    const writable = await handle.createWritable();
+    await writable.write("child");
+    await writable.close();
+    await directory.removeEntry("child.txt");
+    parent.postMessage("child-done", "*");
+  } catch (error) {
+    parent.postMessage("child-error:" + (error && error.message ? error.message : error), "*");
+  }
+})();
+</script>
