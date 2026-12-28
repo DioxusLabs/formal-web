@@ -12,8 +12,8 @@ use crate::dom::event::{EventTarget, EventTargetAccess};
 use crate::dom::fire_event;
 use crate::fileapi::blob::{Blob, blob_from_js_value, bytes_to_js_value, start_get_stream};
 use crate::filesystem::realm::{
-    PromiseKind, error_value, file_system_realm_info, send_file_system_request,
-    with_file_system_realm,
+    PromiseKind, error_value, file_system_realm_info, request_file_system_stream_chunk,
+    send_file_system_request, with_file_system_realm,
 };
 use crate::html::event_loop::Task;
 use crate::js::Types;
@@ -129,8 +129,8 @@ impl FileReader {
         // Step 8: Let chunkPromise be the result of reading a chunk from stream with reader.
         // Step 9: Let isFirstChunk be true.
         // Note: The stream reader is the FileReader stream consumer in
-        // content/src/filesystem/realm.rs; net reads the blob in chunks and
-        // sends FileSystemTask::StreamChunk tasks followed by StreamClose,
+        // content/src/filesystem/realm.rs; content requests each chunk, and
+        // net sends FileSystemTask::StreamChunk tasks followed by StreamClose,
         // which content accumulates and handles as queued file reading tasks.
         let (stream_id, realm) =
             with_file_system_realm(ec, |realm, _ec| Ok((realm.allocate_id(), realm.clone())))?;
@@ -156,7 +156,7 @@ impl FileReader {
         }
         let serialized = blob.serialized();
         match start_get_stream(stream_id, &serialized, ec)? {
-            Ok(()) => Ok(()),
+            Ok(()) => request_file_system_stream_chunk(stream_id, ec),
             Err(error) => {
                 with_file_system_realm(ec, |realm, ec| Ok(realm.remove_stream(stream_id, ec)))?;
                 self.schedule_local_result(generation, operation, type_, Err(error), ec)

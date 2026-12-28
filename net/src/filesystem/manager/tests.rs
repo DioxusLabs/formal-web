@@ -2,19 +2,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
+use std::time::Duration;
 
-use crossbeam_channel::{Receiver, unbounded};
+use crossbeam_channel::{Receiver, TryRecvError, unbounded};
 use ipc::SharedBytes;
 use ipc_messages::content::{Command, DocumentId, EventLoopId};
 use ipc_messages::filesystem::{
-    FileSystemHandleKind, FileSystemId, FileSystemReplyTarget, FileSystemRequest, FileSystemTask,
-    FileSystemWriteChunk, FileSystemWriteData,
+    FileSystemError, FileSystemHandleKind, FileSystemId, FileSystemReplyTarget, FileSystemRequest,
+    FileSystemTask, FileSystemWriteChunk, FileSystemWriteData, SerializedBlob, SerializedBlobPart,
 };
+use ipc_messages::safe_passing_of_structured_data::SerializedRecord;
 use uuid::Uuid;
 
 use super::persistence::{load_storage_key_on_disk, storage_key_directory, write_storage_table};
 use super::{
-    Entry, FileSystemCompletion, FileSystemManager, LOCK_OPEN, LOCK_SHARED, WritableState,
+    CopyRecordRequest, Entry, FileSystemCompletion, FileSystemManager, FileSystemOperation,
+    LOCK_OPEN, LOCK_SHARED, STREAM_CHUNK_SIZE, WritableState,
 };
 
 struct TempRoot(PathBuf);
@@ -49,6 +52,34 @@ fn new_manager_with_completion(root: &Path) -> (FileSystemManager, Receiver<File
 
 fn new_manager(root: &Path) -> FileSystemManager {
     new_manager_with_completion(root).0
+}
+
+fn insert_file_with_bytes(
+    manager: &mut FileSystemManager,
+    root: &Path,
+    storage_key: &str,
+    entry_id: u64,
+    bytes: &[u8],
+) -> Entry {
+    let entry = Entry {
+        id: entry_id,
+        storage_key: storage_key.to_owned(),
+        kind: FileSystemHandleKind::File,
+        name: String::from("file"),
+        path: vec![String::new(), String::from("file")],
+        parent: Some(1),
+        present: true,
+        version: 1,
+        last_modified_ms: 0,
+        lock: LOCK_OPEN,
+        shared_count: 0,
+    };
+    let files_directory = storage_key_directory(root, storage_key).join("files");
+    fs::create_dir_all(&files_directory).expect("create files directory");
+    fs::write(files_directory.join(entry_id.to_string()), bytes).expect("write entry bytes");
+    manager.insert_entry_indexes(&entry);
+    manager.entries.insert(entry_id, entry.clone());
+    entry
 }
 
 fn insert_locked_file(manager: &mut FileSystemManager, storage_key: &str, entry_id: u64) {
@@ -252,6 +283,277 @@ fn write_chunk_owned_error_still_drops_owned_stream() {
     let entry = manager.entries.get(&2).expect("entry remains");
     assert_eq!(entry.lock, LOCK_OPEN);
     assert_eq!(entry.shared_count, 0);
+}
+
+#[test]
+fn repeated_file_blob_exceeding_limit_is_rejected_before_read() {
+    let temp = TempRoot::new("repeated-file-blob");
+    let root = temp.path();
+    let (mut manager, completion_receiver) = new_manager_with_completion(root);
+    let storage_key = String::from("https://example.com");
+    let content_process = Uuid::new_v4();
+    manager.storage_keys.insert(storage_key.clone(), 1);
+    manager
+        .authorized_storage_keys
+        .entry(content_process)
+        .or_default()
+        .insert(storage_key.clone());
+    let file_bytes = vec![7u8; 1024 * 1024];
+    let entry = insert_file_with_bytes(&mut manager, root, &storage_key, 2, &file_bytes);
+    let reference = manager.sign_reference(&entry, entry.version);
+    let part = SerializedBlobPart::File {
+        snapshot_state: reference,
+        offset: 0,
+        length: file_bytes.len() as u64,
+    };
+    let blob = SerializedBlob {
+        type_: String::new(),
+        byte_sequence: vec![part; 65],
+    };
+    let (reply_sender, reply_receiver) =
+        ipc::channel::<Result<SharedBytes, FileSystemError>>().expect("create reply channel");
+    manager.enqueue_request(FileSystemRequest::ReadBlobSync {
+        reply: reply_sender,
+        content_process,
+        storage_key,
+        blob,
+    });
+    let mut handled = 0;
+    let response = loop {
+        match reply_receiver.try_recv() {
+            Ok(incoming) => break incoming.payload,
+            Err(_) => {
+                let completion = completion_receiver
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("inspection completion arrives");
+                manager.handle_completion(completion);
+                handled += 1;
+                assert!(handled < 10, "the repeated-file read submitted extra jobs");
+            }
+        }
+    };
+    let error = response.expect_err("the oversized blob is rejected");
+    assert_eq!(error.name, "QuotaExceededError");
+    assert_eq!(handled, 1, "only the metadata inspection job runs");
+}
+
+#[test]
+fn copy_record_exceeding_limit_is_rejected_before_read() {
+    let temp = TempRoot::new("copy-record-limit");
+    let root = temp.path();
+    let (mut manager, completion_receiver) = new_manager_with_completion(root);
+    let storage_key = String::from("https://example.com");
+    let content_process = Uuid::new_v4();
+    manager.storage_keys.insert(storage_key.clone(), 1);
+    manager
+        .authorized_storage_keys
+        .entry(content_process)
+        .or_default()
+        .insert(storage_key.clone());
+    let file_bytes = vec![3u8; 1024 * 1024];
+    let entry = insert_file_with_bytes(&mut manager, root, &storage_key, 2, &file_bytes);
+    let reference = manager.sign_reference(&entry, entry.version);
+    let part = SerializedBlobPart::File {
+        snapshot_state: reference,
+        offset: 0,
+        length: file_bytes.len() as u64,
+    };
+    let record = SerializedRecord::Blob(SerializedBlob {
+        type_: String::new(),
+        byte_sequence: vec![part; 65],
+    });
+    let (reply_sender, reply_receiver) = unbounded();
+    manager.enqueue_operation(
+        storage_key.clone(),
+        FileSystemOperation::CopyRecord(CopyRecordRequest {
+            content_process,
+            copy_id: 11,
+            record,
+            reply: reply_sender,
+        }),
+    );
+    let mut handled = 0;
+    let (copy_id, result) = loop {
+        match reply_receiver.try_recv() {
+            Ok(completion) => break completion,
+            Err(TryRecvError::Empty) => {
+                let completion = completion_receiver
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("inspection completion arrives");
+                manager.handle_completion(completion);
+                handled += 1;
+                assert!(handled < 10, "the oversized copy submitted extra jobs");
+            }
+            Err(TryRecvError::Disconnected) => panic!("copy reply channel closed"),
+        }
+    };
+    assert_eq!(copy_id, 11);
+    let error = result.expect_err("the oversized record is rejected");
+    assert_eq!(error.name, "QuotaExceededError");
+    assert_eq!(handled, 1, "only the metadata inspection job runs");
+}
+
+#[test]
+fn mixed_blob_with_large_buffer_streams_every_chunk() {
+    let temp = TempRoot::new("mixed-blob-stream");
+    let root = temp.path();
+    let (mut manager, completion_receiver) = new_manager_with_completion(root);
+    let storage_key = String::from("https://example.com");
+    let content_process = Uuid::new_v4();
+    let env = EventLoopId::new();
+    let stream_id = FileSystemId::new(content_process, 1);
+    manager.storage_keys.insert(storage_key.clone(), 1);
+    manager
+        .authorized_storage_keys
+        .entry(content_process)
+        .or_default()
+        .insert(storage_key.clone());
+    let file_bytes: Vec<u8> = (0..1024).map(|index| (index % 251) as u8).collect();
+    let buffer_bytes: Vec<u8> = (0..(STREAM_CHUNK_SIZE * 8 + 123))
+        .map(|index| ((index * 7) % 256) as u8)
+        .collect();
+    let entry = insert_file_with_bytes(&mut manager, root, &storage_key, 2, &file_bytes);
+    let reference = manager.sign_reference(&entry, entry.version);
+    let blob = SerializedBlob {
+        type_: String::new(),
+        byte_sequence: vec![
+            SerializedBlobPart::File {
+                snapshot_state: reference,
+                offset: 0,
+                length: file_bytes.len() as u64,
+            },
+            SerializedBlobPart::Bytes(buffer_bytes.clone()),
+        ],
+    };
+    let (reply_sender, reply_receiver) = ipc::channel::<Command>().expect("create reply channel");
+    let reply = FileSystemReplyTarget {
+        content_command_sender: reply_sender,
+        document_id: DocumentId::new(),
+    };
+    manager.enqueue_request(FileSystemRequest::GetStream {
+        reply,
+        content_process,
+        env,
+        storage_key: storage_key.clone(),
+        stream_id,
+        blob,
+    });
+    let total_length = file_bytes.len() + buffer_bytes.len();
+    let chunk_count = total_length.div_ceil(STREAM_CHUNK_SIZE);
+    for _ in 0..chunk_count {
+        manager.enqueue_request(FileSystemRequest::ReadStreamChunk {
+            content_process,
+            env,
+            stream_id,
+        });
+    }
+    let mut collected = Vec::new();
+    let mut closed = false;
+    let mut handled = 0;
+    while !closed {
+        while let Ok(incoming) = reply_receiver.try_recv() {
+            match incoming.payload {
+                Command::FileSystemTask {
+                    task:
+                        FileSystemTask::StreamChunk {
+                            stream_id: task_stream_id,
+                            result,
+                        },
+                    ..
+                } => {
+                    assert_eq!(task_stream_id, stream_id);
+                    let bytes = result.expect("stream chunk succeeds");
+                    assert!(bytes.as_slice().len() <= STREAM_CHUNK_SIZE);
+                    collected.extend_from_slice(bytes.as_slice());
+                }
+                Command::FileSystemTask {
+                    task:
+                        FileSystemTask::StreamClose {
+                            stream_id: closed_id,
+                        },
+                    ..
+                } => {
+                    assert_eq!(closed_id, stream_id);
+                    closed = true;
+                }
+                _ => panic!("unexpected content command"),
+            }
+        }
+        if closed {
+            break;
+        }
+        let completion = completion_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stream completion arrives");
+        manager.handle_completion(completion);
+        handled += 1;
+        assert!(handled < 10, "mixed stream submitted extra jobs");
+    }
+    let mut expected = file_bytes;
+    expected.extend_from_slice(&buffer_bytes);
+    assert_eq!(collected, expected);
+    assert!(!manager.reads.contains_key(&stream_id));
+    let entry = manager.entries.get(&2).expect("entry remains");
+    assert_eq!(entry.lock, LOCK_OPEN);
+    assert_eq!(entry.shared_count, 0);
+}
+
+#[test]
+fn cancel_immediately_after_stream_releases_pending_read() {
+    let temp = TempRoot::new("cancel-early-stream");
+    let root = temp.path();
+    let (mut manager, completion_receiver) = new_manager_with_completion(root);
+    let storage_key = String::from("https://example.com");
+    let content_process = Uuid::new_v4();
+    let env = EventLoopId::new();
+    let stream_id = FileSystemId::new(content_process, 1);
+    manager.storage_keys.insert(storage_key.clone(), 1);
+    manager
+        .authorized_storage_keys
+        .entry(content_process)
+        .or_default()
+        .insert(storage_key.clone());
+    let file_bytes = vec![5u8; STREAM_CHUNK_SIZE * 2];
+    let entry = insert_file_with_bytes(&mut manager, root, &storage_key, 2, &file_bytes);
+    let reference = manager.sign_reference(&entry, entry.version);
+    let blob = SerializedBlob {
+        type_: String::new(),
+        byte_sequence: vec![SerializedBlobPart::File {
+            snapshot_state: reference,
+            offset: 0,
+            length: file_bytes.len() as u64,
+        }],
+    };
+    let (reply_sender, reply_receiver) = ipc::channel::<Command>().expect("create reply channel");
+    let reply = FileSystemReplyTarget {
+        content_command_sender: reply_sender,
+        document_id: DocumentId::new(),
+    };
+    manager.enqueue_request(FileSystemRequest::GetStream {
+        reply,
+        content_process,
+        env,
+        storage_key,
+        stream_id,
+        blob,
+    });
+    manager.enqueue_request(FileSystemRequest::CancelStream {
+        content_process,
+        env,
+        stream_id,
+    });
+    let completion = completion_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("inspection completion arrives");
+    manager.handle_completion(completion);
+    assert!(!manager.reads.contains_key(&stream_id));
+    let entry = manager.entries.get(&2).expect("entry remains");
+    assert_eq!(entry.lock, LOCK_OPEN);
+    assert_eq!(entry.shared_count, 0);
+    assert!(
+        reply_receiver.try_recv().is_err(),
+        "a canceled stream sends no chunk or close task"
+    );
 }
 
 #[test]

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use ipc_messages::filesystem::{FileSystemError, FileSystemId};
 
-use super::blob_reads::{FileReadSpec, open_reference_file, read_reference_file};
+use super::blob_reads::{FileReadSpec, open_reference_file};
 use super::persistence::{LoadedStorageKey, load_storage_key_on_disk, write_storage_table};
 use super::sync_access::read_access_file;
 use super::writables::{
@@ -128,8 +128,6 @@ pub(super) enum FileSystemIoOperation {
         storage_key: String,
         table_bytes: Vec<u8>,
     },
-    /// Reads the file-referenced byte ranges for Blob reads and IndexedDB record copies.
-    ReadReferencedFiles { specs: Vec<FileReadSpec> },
     /// Reads metadata to clamp each file reference range to the file length.
     InspectFileRanges { specs: Vec<FileReadSpec> },
     /// Reads exact file byte ranges for the next chunk of a blob read (get stream step 3.1.1).
@@ -143,7 +141,9 @@ pub(super) enum FileSystemIoOutput {
     FileSize(u64),
     WritableSwapCreated,
     WriteChunk(WriteChunkDisk),
-    WritableClosed,
+    WritableClosed {
+        table_result: Result<(), FileSystemError>,
+    },
     SwapFilesRemoved,
     SyncRead {
         bytes: Vec<u8>,
@@ -326,7 +326,7 @@ fn execute_io(operation: FileSystemIoOperation) -> Result<FileSystemIoOutput, Fi
             storage_key,
             table_bytes,
         } => {
-            let result = (|| -> Result<(), FileSystemError> {
+            let sync_and_rename = (|| -> Result<(), FileSystemError> {
                 let swap = fs::OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -336,12 +336,17 @@ fn execute_io(operation: FileSystemIoOperation) -> Result<FileSystemIoOutput, Fi
                     .map_err(|error| FileSystemError::new("UnknownError", &error.to_string()))?;
                 fs::rename(&swap_path, &disk_path)
                     .map_err(|error| FileSystemError::new("UnknownError", &error.to_string()))?;
-                write_storage_table(&root, &storage_key, &table_bytes)
+                Ok(())
             })();
-            if result.is_err() {
-                remove_swap_file(&swap_path);
+            match sync_and_rename {
+                Ok(()) => Ok(FileSystemIoOutput::WritableClosed {
+                    table_result: write_storage_table(&root, &storage_key, &table_bytes),
+                }),
+                Err(error) => {
+                    remove_swap_file(&swap_path);
+                    Err(error)
+                }
             }
-            result.map(|()| FileSystemIoOutput::WritableClosed)
         }
         FileSystemIoOperation::RemoveSwapFiles { paths } => {
             for path in &paths {
@@ -443,13 +448,6 @@ fn execute_io(operation: FileSystemIoOperation) -> Result<FileSystemIoOutput, Fi
                 .map_err(|error| FileSystemError::new("UnknownError", &error.to_string()))?;
             write_storage_table(&root, &storage_key, &table_bytes)?;
             Ok(FileSystemIoOutput::SyncClosed)
-        }
-        FileSystemIoOperation::ReadReferencedFiles { specs } => {
-            let mut results = Vec::with_capacity(specs.len());
-            for spec in &specs {
-                results.push(read_reference_file(spec)?);
-            }
-            Ok(FileSystemIoOutput::FileRanges(results))
         }
         FileSystemIoOperation::InspectFileRanges { specs } => {
             let mut opened = Vec::with_capacity(specs.len());

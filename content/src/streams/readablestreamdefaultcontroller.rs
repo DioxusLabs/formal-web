@@ -28,7 +28,7 @@ use super::{
     ReadRequest, ReadableStream, ReadableStreamController, ReadableStreamState, SourceMethod,
     TransformStream, range_error_value,
 };
-use crate::filesystem::realm::cancel_file_system_stream;
+use crate::filesystem::realm::{cancel_file_system_stream, request_file_system_stream_chunk};
 use ipc_messages::filesystem::FileSystemId;
 
 type JsValue = <Types as JsTypes>::JsValue;
@@ -47,6 +47,10 @@ pub(crate) enum PullAlgorithm {
     ReadableByteStreamTeeBranch1(GcCell<ByteTeeState>),
     ReadableByteStreamTeeBranch2(GcCell<ByteTeeState>),
     TransformStreamDefaultSourcePull(TransformStream),
+    FileSystemBlob {
+        #[ignore_trace]
+        stream_id: FileSystemId,
+    },
 }
 
 impl PullAlgorithm {
@@ -87,6 +91,10 @@ impl PullAlgorithm {
             }
             Self::TransformStreamDefaultSourcePull(stream) => {
                 transform_stream_default_source_pull_algorithm(stream.clone(), ec)
+            }
+            Self::FileSystemBlob { stream_id } => {
+                request_file_system_stream_chunk(*stream_id, ec)?;
+                resolved_promise(ec.value_undefined(), ec)
             }
         }
     }

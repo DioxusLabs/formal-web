@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
 use ipc::SharedBytes;
@@ -11,7 +10,10 @@ use ipc_messages::safe_passing_of_structured_data::SerializedRecord;
 use uuid::Uuid;
 
 use super::io::FileSystemIoOperation;
-use super::{ActiveOperation, FileSystemManager, LOCK_OPEN, LOCK_SHARED, MAX_FILE_SIZE};
+use super::{
+    ActiveOperation, FileSystemManager, LOCK_OPEN, LOCK_SHARED, MAX_FILE_SIZE,
+    ReferencedReadRequest,
+};
 
 #[derive(Clone)]
 pub(super) struct FileReadSpec {
@@ -28,6 +30,34 @@ pub(super) enum BlobReadPart {
 pub(super) struct BlobReadPlan {
     pub(super) parts: Vec<BlobReadPart>,
     pub(super) file_specs: Vec<FileReadSpec>,
+    pub(super) inline_length: u64,
+}
+
+pub(super) fn bound_referenced_read(
+    inline_length: u64,
+    clamped: &[(PathBuf, u64, u64)],
+) -> Result<(), FileSystemError> {
+    let total = clamped.iter().fold(inline_length, |total, (_, _, length)| {
+        total.saturating_add(*length)
+    });
+    if total > MAX_FILE_SIZE {
+        return Err(FileSystemError::new(
+            "QuotaExceededError",
+            "the read exceeds the file size limit",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn exact_read_specs(clamped: Vec<(PathBuf, u64, u64)>) -> Vec<FileReadSpec> {
+    clamped
+        .into_iter()
+        .map(|(path, offset, length)| FileReadSpec {
+            path,
+            offset,
+            length,
+        })
+        .collect()
 }
 
 pub(super) fn assemble_blob_read(
@@ -81,31 +111,6 @@ pub(super) fn open_reference_file(
     Ok((file, start, read_length))
 }
 
-/// Reads one file-referenced byte range in one go for
-/// <https://w3c.github.io/FileAPI/#readOperation> and blob URL fetches.
-pub(super) fn read_open_file_range(
-    mut file: fs::File,
-    start: u64,
-    length: u64,
-) -> Result<Vec<u8>, FileSystemError> {
-    if length == 0 {
-        return Ok(Vec::new());
-    }
-    let length = usize::try_from(length)
-        .map_err(|_| FileSystemError::new("NotReadableError", "the read range is too large"))?;
-    file.seek(SeekFrom::Start(start))
-        .map_err(|error| FileSystemError::new("NotReadableError", &error.to_string()))?;
-    let mut data = vec![0u8; length];
-    file.read_exact(&mut data)
-        .map_err(|error| FileSystemError::new("NotReadableError", &error.to_string()))?;
-    Ok(data)
-}
-
-pub(super) fn read_reference_file(spec: &FileReadSpec) -> Result<Vec<u8>, FileSystemError> {
-    let (file, start, length) = open_reference_file(spec)?;
-    read_open_file_range(file, start, length)
-}
-
 pub(super) fn format_file_system_error(error: &FileSystemError) -> String {
     format!("{}: {}", error.name, error.message)
 }
@@ -113,6 +118,50 @@ pub(super) fn format_file_system_error(error: &FileSystemError) -> String {
 pub(super) struct CopyRecordPlan {
     pub(super) record: SerializedRecord,
     pub(super) file_specs: Vec<FileReadSpec>,
+    pub(super) inline_length: u64,
+}
+
+fn blob_inline_length(blob: &SerializedBlob) -> u64 {
+    blob.byte_sequence
+        .iter()
+        .fold(0u64, |total, part| match part {
+            SerializedBlobPart::Bytes(data) => total.saturating_add(data.len() as u64),
+            SerializedBlobPart::File { .. } => total,
+        })
+}
+
+fn record_inline_byte_length(record: &SerializedRecord) -> u64 {
+    match record {
+        SerializedRecord::Blob(blob) => blob_inline_length(blob),
+        SerializedRecord::File { blob, .. } => blob_inline_length(blob),
+        SerializedRecord::ArrayBuffer { data, .. }
+        | SerializedRecord::SharedArrayBuffer { data, .. } => data.len() as u64,
+        SerializedRecord::ArrayBufferView {
+            buffer_serialized, ..
+        } => record_inline_byte_length(buffer_serialized),
+        SerializedRecord::Map(entries) => entries.iter().fold(0u64, |total, (key, value)| {
+            total
+                .saturating_add(record_inline_byte_length(key))
+                .saturating_add(record_inline_byte_length(value))
+        }),
+        SerializedRecord::Set(entries) => entries.iter().fold(0u64, |total, entry| {
+            total.saturating_add(record_inline_byte_length(entry))
+        }),
+        SerializedRecord::Array { properties, .. } | SerializedRecord::Object(properties) => {
+            properties.iter().fold(0u64, |total, (_, value)| {
+                total.saturating_add(record_inline_byte_length(value))
+            })
+        }
+        SerializedRecord::Error {
+            cause: Some(cause), ..
+        } => record_inline_byte_length(cause),
+        SerializedRecord::PlatformObject { fields, .. } => {
+            fields.values().fold(0u64, |total, value| {
+                total.saturating_add(record_inline_byte_length(value))
+            })
+        }
+        _ => 0,
+    }
 }
 
 fn collect_blob_file_specs(
@@ -274,6 +323,15 @@ pub(super) fn assemble_copy_record(
     plan: CopyRecordPlan,
     file_ranges: Vec<Vec<u8>>,
 ) -> Result<SerializedRecord, FileSystemError> {
+    let copied_length = file_ranges.iter().fold(plan.inline_length, |total, bytes| {
+        total.saturating_add(bytes.len() as u64)
+    });
+    if copied_length > MAX_FILE_SIZE {
+        return Err(FileSystemError::new(
+            "QuotaExceededError",
+            "the record exceeds the file size limit",
+        ));
+    }
     let mut file_ranges = file_ranges.into_iter();
     let record = replace_file_references(plan.record, &mut file_ranges);
     assert!(
@@ -319,9 +377,11 @@ impl FileSystemManager {
                 self.submit_operation_io(
                     storage_key,
                     operation_id,
-                    FileSystemIoOperation::ReadReferencedFiles { specs: file_specs },
+                    FileSystemIoOperation::InspectFileRanges { specs: file_specs },
                 );
-                Some(ActiveOperation::ReadBlobSync { reply, plan })
+                Some(ActiveOperation::InspectReferencedFiles {
+                    request: ReferencedReadRequest::ReadBlobSync { reply, plan },
+                })
             }
             Err(error) => {
                 if let Err(send_error) = reply.send(Err(error)) {
@@ -473,9 +533,11 @@ impl FileSystemManager {
     ) -> Result<BlobReadPlan, FileSystemError> {
         let mut parts = Vec::with_capacity(blob.byte_sequence.len());
         let mut file_specs = Vec::new();
+        let mut inline_length = 0u64;
         for part in &blob.byte_sequence {
             match part {
                 SerializedBlobPart::Bytes(data) => {
+                    inline_length = inline_length.saturating_add(data.len() as u64);
                     parts.push(BlobReadPart::Bytes(data.clone()));
                 }
                 SerializedBlobPart::File {
@@ -495,7 +557,11 @@ impl FileSystemManager {
                 }
             }
         }
-        Ok(BlobReadPlan { parts, file_specs })
+        Ok(BlobReadPlan {
+            parts,
+            file_specs,
+            inline_length,
+        })
     }
 
     pub(super) fn prepare_blob_fetch_segments(
@@ -551,8 +617,13 @@ impl FileSystemManager {
             }
             paths.insert(*entry_id, self.entry_data_path(entry));
         }
+        let inline_length = record_inline_byte_length(&record);
         let mut file_specs = Vec::new();
         collect_record_file_specs(&record, &paths, &mut file_specs)?;
-        Ok(CopyRecordPlan { record, file_specs })
+        Ok(CopyRecordPlan {
+            record,
+            file_specs,
+            inline_length,
+        })
     }
 }

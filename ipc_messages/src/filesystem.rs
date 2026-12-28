@@ -435,6 +435,12 @@ pub enum FileSystemRequest {
         stream_id: FileSystemId,
         blob: SerializedBlob,
     },
+    /// Requests the next bounded chunk of an active get stream read.
+    ReadStreamChunk {
+        content_process: Uuid,
+        env: EventLoopId,
+        stream_id: FileSystemId,
+    },
     /// Cancels an active get stream read and releases its shared locks.
     CancelStream {
         content_process: Uuid,

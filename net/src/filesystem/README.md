@@ -44,7 +44,8 @@ Entry locks are open, taken-shared with a count, or taken-exclusive.
 Writable streams keep their buffer in a swap file under
 `<storage-root>/filesystem/swap`; stale swap files are removed when net
 starts, writes and truncates update the swap file in place, and closing syncs
-and atomically renames the swap file over the entry and increments its version.
+and atomically renames the swap file over the entry and increments its version
+in memory even when the table write after the rename fails.
 Sync access handles use the same entry bytes through the entry's exclusive lock
 and reply over the per-request synchronous IPC channel; writes and truncates
 update the entry's version and timestamp in memory and `flush()` and `close()`
@@ -54,12 +55,12 @@ process or realm UUID as their scope, so a sequential local id cannot address
 another process's or realm's record.
 
 `get stream` takes a shared lock on each referenced file entry when the queue
-head runs, then reads the blob off the key queue one bounded chunk per pool job
-and sends each chunk as a stream chunk task, followed by a close task (or an
-error task when the entry changed, was removed, or became unreadable).  The
-lock is held until the last chunk, error, cancellation (`CancelStream`), or
-environment release, and each `ReadChunk` trace event records the entry's lock
-state for model validation.  File copies — both writing a referenced `File` into a writable
+head runs, then reads the blob off the key queue one bounded chunk per
+content request (`ReadStreamChunk`) and sends each chunk as a stream chunk
+task, followed by a close task (or an error task when the entry changed, was
+removed, or became unreadable).  The lock is held until the last chunk, error,
+cancellation (`CancelStream`), or environment release, and each `ReadChunk`
+trace event records the entry's lock state for model validation.  File copies — both writing a referenced `File` into a writable
 stream and copying a referenced blob for Indexed Database storage — run on the
 file system pool in bounded chunks while their operation holds the key queue.
 The Indexed Database copy is asynchronous: the put request waits in the
@@ -91,14 +92,11 @@ copied or cloned.
   64 MiB.
 - Directory iteration snapshots the children when an iterator is first used,
   so entries created later during the same iteration are not visited.
-- A blob fetch holds no entry locks: `prepare_blob_fetch_segments` validates
-  each file reference and resolves its path, then the pool job opens and reads that path
-  without taking a shared entry lock, registering a read, or rechecking the
-  snapshot version.  A concurrent removal, closing writable or in-place sync
-  access write can therefore change or remove the bytes mid-fetch, and
-  environment release does not cancel the read.  Keep the referenced entries
-  alive for the fetch by taking shared locks (or copying the bytes into a
-  fetch-owned snapshot) and releasing them on completion, error or release.
+- Metadata work grows with the number of entries: create, remove, close,
+  sync access flush and close scan the manager's entries for the storage key
+  and rewrite the key's whole persisted table.  Creating many files therefore
+  costs quadratic time and blocks other requests on the same key; an index or
+  per-entry metadata writes would avoid the scan and full-table rewrite.
 - The network side consults the file manager only for `Request::BlobFetch`,
   which content sends after resolving a blob URL.  `Request::NavigationFetch`
   bypasses the blob URL owner and the file manager, so a navigation to a

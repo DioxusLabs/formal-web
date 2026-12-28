@@ -12,8 +12,8 @@ use js_engine::{Completion, ExecutionContext, JsTypes};
 use crate::encoding::TextDecoderStream;
 use crate::fileapi::file::File;
 use crate::filesystem::realm::{
-    PromiseKind, error_value, file_system_realm_info, send_file_system_request,
-    with_file_system_realm,
+    PromiseKind, error_value, file_system_realm_info, request_file_system_stream_chunk,
+    send_file_system_request, with_file_system_realm,
 };
 use crate::js::Types;
 use crate::js::platform_objects::log_tla_event_with_environment;
@@ -343,7 +343,9 @@ impl Blob {
         let (stream, stream_object) = match &file_stream {
             Some((stream_id, _)) => create_readable_byte_stream(
                 StartAlgorithm::ReturnUndefined,
-                PullAlgorithm::ReturnUndefined,
+                PullAlgorithm::FileSystemBlob {
+                    stream_id: *stream_id,
+                },
                 CancelAlgorithm::FileSystemBlob {
                     stream_id: *stream_id,
                 },
@@ -362,9 +364,9 @@ impl Blob {
         // Step 3: Run the following steps in parallel:
         // Note: For a Blob whose parts are all bytes, the bytes are enqueued
         // inline below without a file reading task. For a file reference, the
-        // network process reads the blob in bounded chunks and sends each as
-        // a FileSystemTask::StreamChunk followed by StreamClose; content runs
-        // each as the queued task.
+        // stream's pull algorithm requests each bounded chunk from the network
+        // process, which sends it as a FileSystemTask::StreamChunk followed by
+        // StreamClose; content runs each as the queued task.
         if let Some(bytes) = memory_bytes {
             if !bytes.is_empty() {
                 // Step 3.1.2.2: Let chunk be a new Uint8Array wrapping an ArrayBuffer containing bytes. If creating the ArrayBuffer throws an exception, then error stream with that exception and abort these steps.
@@ -505,7 +507,7 @@ impl Blob {
             );
         }
         match start_get_stream(stream_id, &serialized, ec)? {
-            Ok(()) => {}
+            Ok(()) => request_file_system_stream_chunk(stream_id, ec)?,
             Err(error) => {
                 with_file_system_realm(ec, |realm, ec| Ok(realm.remove_stream(stream_id, ec)))?;
                 let reason = error_value(&error, ec);
@@ -562,8 +564,8 @@ pub(crate) fn start_get_stream(
 ) -> Completion<Result<(), FileSystemError>, Types> {
     // Step 3: Run the following steps in parallel:
     // Note: This sends the request that starts step 3 in the network process
-    // (net/src/filesystem/manager/streams.rs::prepare_stream); net reads the blob in
-    // bounded chunks and sends each chunk and the close as queued tasks.
+    // (net/src/filesystem/manager/streams.rs::prepare_stream); content requests
+    // each bounded chunk, and net sends each chunk and the close as queued tasks.
     let info = match file_system_realm_info(ec)? {
         Ok(info) => info,
         Err(error) => return Ok(Err(error)),

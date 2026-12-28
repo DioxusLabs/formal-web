@@ -10,11 +10,13 @@ when the entry is gone or its version changed.
 
 `Blob.stream()` creates a byte `ReadableStream`; memory-only blobs enqueue
 their bytes locally, while referenced blobs register the stream id in
-`filesystem/realm.rs` and net reads the byte sequence in bounded chunks,
-delivering each as a `FileSystemTask::StreamChunk` task and then closing the
-stream with `FileSystemTask::StreamClose`.  Net holds a shared lock on each
-file entry it reads for the duration of the read, released at the last chunk,
-on error, on cancellation, or when the environment is released.  `text()`/
+`filesystem/realm.rs` and request each bounded chunk from net as the stream
+pulls (or after each chunk for `text()`/`arrayBuffer()`/`bytes()` and
+`FileReader`), with net delivering each chunk as a
+`FileSystemTask::StreamChunk` task and then closing the stream with
+`FileSystemTask::StreamClose`.  Net holds a shared lock on each file entry it
+reads for the duration of the read, released at the last chunk, on error, on
+cancellation, or when the environment is released.  `text()`/
 `arrayBuffer()`/`bytes()` read a memory blob directly and a referenced blob
 through one get stream request; `FileReader` queues each event as a file reading task for both a memory blob
 and a referenced blob (the net task delivers the bytes, then the event tasks
@@ -44,9 +46,7 @@ agent, which reads it through the same net fetch.
   content process, so net cannot read them without asking content, and the
   entry must stay alive for the pending fetch.
 - A referenced blob fetch sends the serialized blob to net, so revoking the
-  blob URL does not cancel the fetch, but the file entries it references are
-  not locked or kept alive during the fetch (see
-  `net/src/filesystem/README.md`, "Remaining work").
+  blob URL does not cancel a fetch that is already pending.
 - `HTMLInputElement.files` returns an empty `FileList`; no file-selection
   flow populates it.
 - `textStream()` pipes through `TextDecoderStream` but the decoder's

@@ -15,13 +15,15 @@ promise with `create_file_system_promise`, builds its request from
 which registers the promise on success or rejects it on a send error; promise
 creation stays separate from queuing the parallel steps.  A `Command::FileSystemTask` queues
 one `Task::RunFileSystem`; net never settles a promise except through that
-task.  A `StreamChunk` task appends one chunk to a Blob stream, Blob-bytes
-promise or FileReader read; a `StreamClose` task closes the stream or settles
-the accumulated bytes, and a `StreamChunk` error errors the stream or rejects
-the read.  While net reads a file entry it holds a shared lock on that entry
-until the last chunk, error, cancellation or environment release.  Cancelling
-a Blob stream sends `CancelStream` to net to drop the read and release its
-locks.
+task.  A Blob stream's pull algorithm and the Blob-bytes/FileReader consumers
+send `ReadStreamChunk` for each next chunk; a `StreamChunk` task appends one
+chunk to a Blob stream, Blob-bytes promise or FileReader read; a
+`StreamClose` task closes the stream or settles the accumulated bytes, and a
+`StreamChunk` error errors the stream or rejects the read.  While net reads a
+file entry it holds a shared lock on that entry until the last chunk, error,
+cancellation or environment release.  Cancelling a Blob stream sends
+`CancelStream` to net to drop the read or pending get-stream request and
+release its locks.
 
 `FileSystemWritableFileStream` is a `WritableStream` platform object with this
 interface's prototype and native streams sink algorithms

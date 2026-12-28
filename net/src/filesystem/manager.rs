@@ -36,8 +36,8 @@ mod sync_access;
 mod writables;
 
 use blob_reads::{
-    BlobReadPlan, CopyRecordPlan, assemble_blob_read, assemble_copy_record,
-    format_file_system_error,
+    BlobReadPlan, CopyRecordPlan, assemble_blob_read, assemble_copy_record, bound_referenced_read,
+    exact_read_specs, format_file_system_error,
 };
 use io::{
     FileSystemCompletion, FileSystemIoOperation, FileSystemIoOutput, FileSystemJob,
@@ -48,7 +48,7 @@ use persistence::{
     PersistedEntry, clear_swap_directory, load_or_create_signing_key, now_ms, random_bytes,
     storage_key_directory, write_next_entry_id_at_least, write_storage_table,
 };
-use streams::{PreparedStream, StreamReadState, open_prepared_stream};
+use streams::{PendingStream, PreparedStream, StreamReadState, open_prepared_stream};
 use sync_access::AccessState;
 use writables::WritableState;
 
@@ -146,6 +146,26 @@ enum WriteChunkKind {
     Truncate { size: u64 },
 }
 
+enum ReferencedReadRequest {
+    ReadBlobSync {
+        reply: ipc::IpcSender<Result<SharedBytes, FileSystemError>>,
+        plan: BlobReadPlan,
+    },
+    BlobFetch {
+        request_id: Uuid,
+        reply: FetchReplySender,
+        final_url: String,
+        content_type: String,
+        plan: BlobReadPlan,
+    },
+    CopyRecord {
+        copy_id: u64,
+        reply: Sender<CopyCompletion>,
+        content_process: Uuid,
+        plan: CopyRecordPlan,
+    },
+}
+
 enum ActiveOperation {
     LoadStorageKey,
     CreateChild {
@@ -228,9 +248,11 @@ enum ActiveOperation {
         access_id: FileSystemId,
         state: AccessState,
     },
-    ReadBlobSync {
-        reply: ipc::IpcSender<Result<SharedBytes, FileSystemError>>,
-        plan: BlobReadPlan,
+    InspectReferencedFiles {
+        request: ReferencedReadRequest,
+    },
+    ReadReferencedFiles {
+        request: ReferencedReadRequest,
     },
     GetStream {
         env: EventLoopId,
@@ -240,19 +262,6 @@ enum ActiveOperation {
         reply: FileSystemReplyTarget,
         reference_entry: Option<u64>,
         prepared: PreparedStream,
-    },
-    BlobFetch {
-        request_id: Uuid,
-        reply: FetchReplySender,
-        final_url: String,
-        content_type: String,
-        plan: BlobReadPlan,
-    },
-    CopyRecord {
-        copy_id: u64,
-        reply: Sender<CopyCompletion>,
-        content_process: Uuid,
-        plan: CopyRecordPlan,
     },
     ReleaseEnvironment {
         content_process: Uuid,
@@ -699,6 +708,11 @@ fn request_environment(request: &FileSystemRequest) -> Option<(Uuid, EventLoopId
             env,
             ..
         }
+        | FileSystemRequest::ReadStreamChunk {
+            content_process,
+            env,
+            ..
+        }
         | FileSystemRequest::CancelStream {
             content_process,
             env,
@@ -759,6 +773,7 @@ struct FileSystemManager {
     accesses: HashMap<FileSystemId, AccessState>,
     iterators: HashMap<(Uuid, EventLoopId, FileSystemId), IteratorState>,
     reads: HashMap<FileSystemId, StreamReadState>,
+    pending_streams: HashMap<FileSystemId, PendingStream>,
     next_stream_id: u64,
     next_access_id: u64,
     storage_keys: HashMap<String, u64>,
@@ -815,6 +830,7 @@ impl FileSystemManager {
             accesses: HashMap::new(),
             iterators: HashMap::new(),
             reads: HashMap::new(),
+            pending_streams: HashMap::new(),
             next_stream_id: 1,
             next_access_id: 1,
             storage_keys: HashMap::new(),
@@ -955,6 +971,9 @@ impl FileSystemManager {
                     Err(error) => Err(error),
                 };
                 self.complete_stream_chunk(stream_id, result);
+                if self.reads.contains_key(&stream_id) {
+                    self.schedule_stream_chunk(stream_id);
+                }
                 self.assert_invariants();
             }
             FileSystemJobTarget::Operation {
@@ -985,9 +1004,17 @@ impl FileSystemManager {
                         .expect("QueuesWellFormed: active operation has a continuation")
                 };
                 self.begin_touched();
-                self.complete_operation(&storage_key, active, result);
-                self.finish_queue_head(&storage_key, operation_id);
-                self.dispatch_next(&storage_key);
+                let continuation =
+                    self.complete_operation(&storage_key, operation_id, active, result);
+                if let Some(continuation) = continuation {
+                    self.storage_key_queues
+                        .get_mut(&storage_key)
+                        .expect("continuation has a storage key queue")
+                        .active_operation = Some(continuation);
+                } else {
+                    self.finish_queue_head(&storage_key, operation_id);
+                    self.dispatch_next(&storage_key);
+                }
             }
         }
     }
@@ -1210,6 +1237,16 @@ impl FileSystemManager {
                 self.enqueue_release_content_process(content_process);
                 return;
             }
+            FileSystemRequest::ReadStreamChunk {
+                content_process,
+                env,
+                stream_id,
+            } => {
+                self.begin_touched();
+                self.request_stream_chunk(content_process, env, stream_id);
+                self.assert_invariants();
+                return;
+            }
             FileSystemRequest::CancelStream {
                 content_process,
                 env,
@@ -1303,7 +1340,12 @@ impl FileSystemManager {
                         .cloned()
                 })
                 .unwrap_or_default(),
-            FileSystemRequest::CancelStream {
+            FileSystemRequest::ReadStreamChunk {
+                content_process,
+                env,
+                ..
+            }
+            | FileSystemRequest::CancelStream {
                 content_process,
                 env,
                 ..
@@ -1844,8 +1886,9 @@ impl FileSystemManager {
             ),
             FileSystemRequest::ReleaseEnvironment { .. }
             | FileSystemRequest::ReleaseContentProcess { .. }
+            | FileSystemRequest::ReadStreamChunk { .. }
             | FileSystemRequest::CancelStream { .. } => {
-                unreachable!("release and cancel requests are routed before the queue")
+                unreachable!("release and stream requests are routed before the queue")
             }
         }
     }
@@ -1886,14 +1929,16 @@ impl FileSystemManager {
                 self.submit_operation_io(
                     storage_key,
                     operation_id,
-                    FileSystemIoOperation::ReadReferencedFiles { specs: file_specs },
+                    FileSystemIoOperation::InspectFileRanges { specs: file_specs },
                 );
-                Some(ActiveOperation::BlobFetch {
-                    request_id,
-                    reply,
-                    final_url,
-                    content_type,
-                    plan,
+                Some(ActiveOperation::InspectReferencedFiles {
+                    request: ReferencedReadRequest::BlobFetch {
+                        request_id,
+                        reply,
+                        final_url,
+                        content_type,
+                        plan,
+                    },
                 })
             }
             Err(error) => {
@@ -1926,13 +1971,15 @@ impl FileSystemManager {
                 self.submit_operation_io(
                     storage_key,
                     operation_id,
-                    FileSystemIoOperation::ReadReferencedFiles { specs: file_specs },
+                    FileSystemIoOperation::InspectFileRanges { specs: file_specs },
                 );
-                Some(ActiveOperation::CopyRecord {
-                    copy_id,
-                    reply,
-                    content_process,
-                    plan,
+                Some(ActiveOperation::InspectReferencedFiles {
+                    request: ReferencedReadRequest::CopyRecord {
+                        copy_id,
+                        reply,
+                        content_process,
+                        plan,
+                    },
                 })
             }
             Err(error) => {
@@ -1951,9 +1998,10 @@ impl FileSystemManager {
     fn complete_operation(
         &mut self,
         storage_key: &str,
+        operation_id: u64,
         operation: ActiveOperation,
         result: Result<FileSystemIoOutput, FileSystemError>,
-    ) {
+    ) -> Option<ActiveOperation> {
         match operation {
             ActiveOperation::LoadStorageKey => {
                 let result = take_io_output(result, "load storage key", |output| match output {
@@ -2151,14 +2199,12 @@ impl FileSystemManager {
                 new_version,
                 new_last_modified,
             } => {
-                let close_result =
-                    take_io_output(result, "close writable", |output| match output {
-                        FileSystemIoOutput::WritableClosed => Some(()),
-                        _ => None,
-                    });
-                if close_result.is_ok()
-                    && let Some(entry) = self.entries.get_mut(&entry_id)
-                {
+                let (renamed, close_result) = match result {
+                    Ok(FileSystemIoOutput::WritableClosed { table_result }) => (true, table_result),
+                    Ok(_) => panic!("close writable file system worker returned the wrong output"),
+                    Err(error) => (false, Err(error)),
+                };
+                if renamed && let Some(entry) = self.entries.get_mut(&entry_id) {
                     entry.version = new_version;
                     entry.last_modified_ms = new_last_modified;
                     self.touch(entry_id);
@@ -2337,17 +2383,6 @@ impl FileSystemManager {
                     log::error!("failed to send file system sync reply: {send_error}");
                 }
             }
-            ActiveOperation::ReadBlobSync { reply, plan } => {
-                let result = take_io_output(result, "read blob sync", |output| match output {
-                    FileSystemIoOutput::FileRanges(ranges) => Some(ranges),
-                    _ => None,
-                })
-                .and_then(|ranges| assemble_blob_read(plan, ranges))
-                .map(SharedBytes::from_vec);
-                if let Err(send_error) = reply.send(result) {
-                    log::error!("failed to send file system blob sync reply: {send_error}");
-                }
-            }
             ActiveOperation::GetStream {
                 env,
                 content_process,
@@ -2357,6 +2392,9 @@ impl FileSystemManager {
                 reference_entry,
                 prepared,
             } => {
+                if self.take_canceled_pending_stream(content_process, env, stream_id) {
+                    return None;
+                }
                 self.trace_event(storage_key, "GetStreamSteps", vec![env.to_string()]);
                 let opened = take_io_output(result, "open stream", |output| match output {
                     FileSystemIoOutput::ClampedFileRanges(opened) => Some(opened),
@@ -2401,6 +2439,7 @@ impl FileSystemManager {
                         }
                     }
                     Err(error) => {
+                        self.pending_streams.remove(&stream_id);
                         let lock_state = reference_entry
                             .and_then(|entry_id| self.entries.get(&entry_id))
                             .map(|entry| lock_state_name(entry.lock))
@@ -2424,47 +2463,16 @@ impl FileSystemManager {
                     }
                 }
             }
-            ActiveOperation::BlobFetch {
-                request_id,
-                reply,
-                final_url,
-                content_type,
-                plan,
-            } => {
-                let result = take_io_output(result, "blob fetch", |output| match output {
-                    FileSystemIoOutput::FileRanges(ranges) => Some(ranges),
-                    _ => None,
-                })
-                .and_then(|ranges| assemble_blob_read(plan, ranges))
-                .map(|body| FetchResponse {
-                    final_url,
-                    status: 200,
-                    content_type,
-                    body,
-                })
-                .map_err(|error| format_file_system_error(&error));
-                if let Err(send_error) = reply.send((request_id, result)) {
-                    log::error!("failed to send blob fetch response to net: {send_error}");
-                }
+            ActiveOperation::InspectReferencedFiles { request } => {
+                return self.finish_referenced_read_inspection(
+                    storage_key,
+                    operation_id,
+                    request,
+                    result,
+                );
             }
-            ActiveOperation::CopyRecord {
-                copy_id,
-                reply,
-                content_process,
-                plan,
-            } => {
-                let result = take_io_output(result, "copy record", |output| match output {
-                    FileSystemIoOutput::FileRanges(ranges) => Some(ranges),
-                    _ => None,
-                })
-                .and_then(|ranges| assemble_copy_record(plan, ranges));
-                if let Err(send_error) = reply.send((copy_id, result)) {
-                    log::error!(
-                        "failed to send file system copy reply for process {} storage key {}: {send_error:?}",
-                        content_process,
-                        storage_key
-                    );
-                }
+            ActiveOperation::ReadReferencedFiles { request } => {
+                self.finish_referenced_read(storage_key, request, result);
             }
             ActiveOperation::ReleaseEnvironment {
                 content_process,
@@ -2498,6 +2506,135 @@ impl FileSystemManager {
                     );
                 }
                 self.release_content_process_for_storage_key(content_process, storage_key);
+            }
+        }
+        None
+    }
+
+    fn finish_referenced_read_inspection(
+        &mut self,
+        storage_key: &str,
+        operation_id: u64,
+        request: ReferencedReadRequest,
+        result: Result<FileSystemIoOutput, FileSystemError>,
+    ) -> Option<ActiveOperation> {
+        let clamped = match result {
+            Ok(FileSystemIoOutput::ClampedFileRanges(clamped)) => clamped,
+            Ok(_) => panic!("referenced file inspection returned the wrong output"),
+            Err(error) => {
+                self.fail_referenced_read(storage_key, request, error);
+                return None;
+            }
+        };
+        let inline_length = match &request {
+            ReferencedReadRequest::ReadBlobSync { plan, .. }
+            | ReferencedReadRequest::BlobFetch { plan, .. } => plan.inline_length,
+            ReferencedReadRequest::CopyRecord { plan, .. } => plan.inline_length,
+        };
+        if let Err(error) = bound_referenced_read(inline_length, &clamped) {
+            self.fail_referenced_read(storage_key, request, error);
+            return None;
+        }
+        let specs = exact_read_specs(clamped);
+        self.submit_operation_io(
+            storage_key,
+            operation_id,
+            FileSystemIoOperation::ReadExactFileRanges { specs },
+        );
+        Some(ActiveOperation::ReadReferencedFiles { request })
+    }
+
+    fn fail_referenced_read(
+        &self,
+        storage_key: &str,
+        request: ReferencedReadRequest,
+        error: FileSystemError,
+    ) {
+        match request {
+            ReferencedReadRequest::ReadBlobSync { reply, .. } => {
+                if let Err(send_error) = reply.send(Err(error)) {
+                    log::error!("failed to send file system blob sync reply: {send_error}");
+                }
+            }
+            ReferencedReadRequest::BlobFetch {
+                request_id, reply, ..
+            } => {
+                if let Err(send_error) =
+                    reply.send((request_id, Err(format_file_system_error(&error))))
+                {
+                    log::error!("failed to send blob fetch error to net: {send_error}");
+                }
+            }
+            ReferencedReadRequest::CopyRecord {
+                copy_id,
+                reply,
+                content_process,
+                ..
+            } => {
+                if let Err(send_error) = reply.send((copy_id, Err(error))) {
+                    log::error!(
+                        "failed to send file system copy reply for process {} storage key {}: {send_error:?}",
+                        content_process,
+                        storage_key
+                    );
+                }
+            }
+        }
+    }
+
+    fn finish_referenced_read(
+        &mut self,
+        storage_key: &str,
+        request: ReferencedReadRequest,
+        result: Result<FileSystemIoOutput, FileSystemError>,
+    ) {
+        let ranges_result = take_io_output(result, "referenced read", |output| match output {
+            FileSystemIoOutput::FileRanges(ranges) => Some(ranges),
+            _ => None,
+        });
+        match request {
+            ReferencedReadRequest::ReadBlobSync { reply, plan } => {
+                let result = ranges_result
+                    .and_then(|ranges| assemble_blob_read(plan, ranges))
+                    .map(SharedBytes::from_vec);
+                if let Err(send_error) = reply.send(result) {
+                    log::error!("failed to send file system blob sync reply: {send_error}");
+                }
+            }
+            ReferencedReadRequest::BlobFetch {
+                request_id,
+                reply,
+                final_url,
+                content_type,
+                plan,
+            } => {
+                let result = ranges_result
+                    .and_then(|ranges| assemble_blob_read(plan, ranges))
+                    .map(|body| FetchResponse {
+                        final_url,
+                        status: 200,
+                        content_type,
+                        body,
+                    })
+                    .map_err(|error| format_file_system_error(&error));
+                if let Err(send_error) = reply.send((request_id, result)) {
+                    log::error!("failed to send blob fetch response to net: {send_error}");
+                }
+            }
+            ReferencedReadRequest::CopyRecord {
+                copy_id,
+                reply,
+                content_process,
+                plan,
+            } => {
+                let result = ranges_result.and_then(|ranges| assemble_copy_record(plan, ranges));
+                if let Err(send_error) = reply.send((copy_id, result)) {
+                    log::error!(
+                        "failed to send file system copy reply for process {} storage key {}: {send_error:?}",
+                        content_process,
+                        storage_key
+                    );
+                }
             }
         }
     }
@@ -2557,6 +2694,8 @@ impl FileSystemManager {
                 && state.env == env
                 && state.storage_key == storage_key)
         });
+        self.pending_streams
+            .retain(|_, state| !(state.content_process == content_process && state.env == env));
         self.environment_storage_keys
             .remove(&(content_process, env));
     }
@@ -2608,6 +2747,8 @@ impl FileSystemManager {
         self.iterators.retain(|_, state| {
             !(state.content_process == content_process && state.storage_key == storage_key)
         });
+        self.pending_streams
+            .retain(|_, state| state.content_process != content_process);
         self.environment_storage_keys
             .retain(|(process, _), key| !(*process == content_process && key == storage_key));
         let remaining = self

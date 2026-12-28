@@ -9,7 +9,7 @@ use crate::fileapi::blob::bytes_to_js_value;
 use crate::fileapi::create_file_from_reference;
 use crate::filesystem::realm::{
     PendingOperation, PromiseKind, StreamDelivery, StreamEvent, error_value, make_handle_object,
-    with_file_system_realm,
+    request_file_system_stream_chunk, with_file_system_realm,
 };
 use crate::filesystem::sync_access_handle::FileSystemSyncAccessHandle;
 use crate::filesystem::writable::create_from_stream_id;
@@ -142,6 +142,7 @@ fn handle_stream_chunk(
     result: Result<Vec<u8>, FileSystemError>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
+    let succeeded = result.is_ok();
     let delivery =
         with_file_system_realm(
             ec,
@@ -150,7 +151,12 @@ fn handle_stream_chunk(
     let Some(delivery) = delivery else {
         return Ok(());
     };
-    handle_stream_delivery(delivery, ec)
+    let request_next = succeeded && !matches!(&delivery, StreamDelivery::Readable { .. });
+    handle_stream_delivery(delivery, ec)?;
+    if request_next {
+        request_file_system_stream_chunk(stream_id, ec)?;
+    }
+    Ok(())
 }
 
 fn handle_stream_close(

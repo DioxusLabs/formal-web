@@ -447,6 +447,25 @@ fn resolve_promise_undefined(ec: &mut dyn ExecutionContext<Types>) -> Completion
     Ok(promise_object)
 }
 
+pub(crate) fn request_file_system_stream_chunk(
+    stream_id: FileSystemId,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    if let Ok(info) = file_system_realm_info(ec)?
+        && let Err(error) = send_file_system_request(
+            ec,
+            FileSystemRequest::ReadStreamChunk {
+                content_process: info.content_process,
+                env: info.env,
+                stream_id,
+            },
+        )
+    {
+        log::error!("failed to request file system stream chunk {stream_id}: {error:?}");
+    }
+    Ok(())
+}
+
 pub(crate) fn cancel_file_system_stream(
     stream_id: FileSystemId,
     ec: &mut dyn ExecutionContext<Types>,

@@ -4,15 +4,18 @@ use std::path::PathBuf;
 use ipc::SharedBytes;
 use ipc_messages::content::EventLoopId;
 use ipc_messages::filesystem::{
-    FileSystemError, FileSystemHandleKind, FileSystemId, FileSystemReplyTarget, FileSystemTask,
-    SerializedBlob, SerializedBlobPart,
+    FileSystemError, FileSystemHandleKind, FileSystemId, FileSystemReplyTarget, FileSystemRequest,
+    FileSystemTask, SerializedBlob, SerializedBlobPart,
 };
 use uuid::Uuid;
 
 use super::blob_reads::FileReadSpec;
 use super::io::FileSystemIoOperation;
 use super::locks::lock_state_name;
-use super::{ActiveOperation, FileSystemManager, LOCK_OPEN, LOCK_SHARED, STREAM_CHUNK_SIZE};
+use super::{
+    ActiveOperation, FileSystemManager, FileSystemOperation, LOCK_OPEN, LOCK_SHARED,
+    STREAM_CHUNK_SIZE,
+};
 
 pub(super) struct PreparedStream {
     segments: Vec<PreparedStreamSegment>,
@@ -61,6 +64,13 @@ impl StreamReadSegment {
     }
 }
 
+pub(super) struct PendingStream {
+    pub(super) content_process: Uuid,
+    pub(super) env: EventLoopId,
+    pub(super) chunk_requests: u64,
+    pub(super) canceled: bool,
+}
+
 pub(super) struct StreamReadState {
     pub(super) content_process: Uuid,
     pub(super) env: EventLoopId,
@@ -72,6 +82,7 @@ pub(super) struct StreamReadState {
     pub(super) entry_locks: Vec<(u64, u64)>,
     pub(super) active: bool,
     pending_chunk: Option<StreamChunkPlan>,
+    chunk_requests: u64,
 }
 
 enum StreamChunkPlanPart {
@@ -155,6 +166,9 @@ impl FileSystemManager {
         blob: SerializedBlob,
         reply: FileSystemReplyTarget,
     ) -> Option<ActiveOperation> {
+        if self.take_canceled_pending_stream(content_process, env, stream_id) {
+            return None;
+        }
         self.trace_start(storage_key, env);
         let reference_entry = blob.byte_sequence.iter().find_map(|part| match part {
             SerializedBlobPart::File { snapshot_state, .. } => Some(snapshot_state.entry),
@@ -188,6 +202,7 @@ impl FileSystemManager {
                 })
             }
             Err(error) => {
+                self.pending_streams.remove(&stream_id);
                 self.trace_event(storage_key, "GetStreamSteps", vec![env.to_string()]);
                 let lock_state = reference_entry
                     .and_then(|entry_id| self.entries.get(&entry_id))
@@ -278,6 +293,17 @@ impl FileSystemManager {
         opened: OpenedStream,
     ) -> Result<(), FileSystemError> {
         // Step 3.1: While not all bytes of blob have been read:
+        let pending = self.pending_streams.remove(&stream_id);
+        let chunk_requests = match pending {
+            Some(pending) if pending.content_process == content_process && pending.env == env => {
+                if pending.canceled {
+                    return Ok(());
+                }
+                pending.chunk_requests
+            }
+            Some(_) => 0,
+            None => 0,
+        };
         let mut taken = Vec::new();
         for (entry_id, _) in &opened.entries {
             if !self.file_entry_lock_take(*entry_id, false) {
@@ -329,11 +355,12 @@ impl FileSystemManager {
                 entry_locks: opened.entries,
                 active: true,
                 pending_chunk: None,
+                chunk_requests,
             },
         );
         if total_length == 0 {
             self.close_stream_read(stream_id);
-        } else {
+        } else if chunk_requests > 0 {
             self.schedule_stream_chunk(stream_id);
         }
         Ok(())
@@ -412,30 +439,39 @@ impl FileSystemManager {
     }
 
     /// <https://w3c.github.io/FileAPI/#blob-get-stream>
-    fn schedule_stream_chunk(&mut self, stream_id: FileSystemId) {
+    pub(super) fn schedule_stream_chunk(&mut self, stream_id: FileSystemId) {
         // Step 3.1: While not all bytes of blob have been read:
-        let Some(state) = self.reads.get(&stream_id) else {
-            return;
-        };
-        if !state.active {
-            return;
-        }
-        let planned = Self::stream_chunk_plan(state);
-        match planned {
-            Ok((plan, file_specs)) => {
-                if let Some(state) = self.reads.get_mut(&stream_id) {
-                    state.pending_chunk = Some(plan);
+        loop {
+            let planned = {
+                let Some(state) = self.reads.get_mut(&stream_id) else {
+                    return;
+                };
+                if !state.active || state.pending_chunk.is_some() || state.chunk_requests == 0 {
+                    return;
                 }
-                if file_specs.is_empty() {
-                    self.complete_stream_chunk(stream_id, Ok(Vec::new()));
-                } else {
-                    self.submit_stream_io(
-                        stream_id,
-                        FileSystemIoOperation::ReadExactFileRanges { specs: file_specs },
-                    );
+                state.chunk_requests -= 1;
+                Self::stream_chunk_plan(state)
+            };
+            match planned {
+                Ok((plan, file_specs)) => {
+                    if let Some(state) = self.reads.get_mut(&stream_id) {
+                        state.pending_chunk = Some(plan);
+                    }
+                    if file_specs.is_empty() {
+                        self.complete_stream_chunk(stream_id, Ok(Vec::new()));
+                    } else {
+                        self.submit_stream_io(
+                            stream_id,
+                            FileSystemIoOperation::ReadExactFileRanges { specs: file_specs },
+                        );
+                        return;
+                    }
+                }
+                Err(error) => {
+                    self.fail_stream_read(stream_id, error);
+                    return;
                 }
             }
-            Err(error) => self.fail_stream_read(stream_id, error),
         }
     }
 
@@ -513,11 +549,8 @@ impl FileSystemManager {
         );
         if new_position >= total_length {
             self.close_stream_read(stream_id);
-        } else {
-            if let Some(state) = self.reads.get_mut(&stream_id) {
-                state.position = new_position;
-            }
-            self.schedule_stream_chunk(stream_id);
+        } else if let Some(state) = self.reads.get_mut(&stream_id) {
+            state.position = new_position;
         }
     }
 
@@ -585,31 +618,148 @@ impl FileSystemManager {
         );
     }
 
-    /// Cancels an active blob read when the readable stream is canceled.
+    pub(super) fn request_stream_chunk(
+        &mut self,
+        content_process: Uuid,
+        env: EventLoopId,
+        stream_id: FileSystemId,
+    ) {
+        if let Some(state) = self.reads.get_mut(&stream_id) {
+            if state.content_process != content_process || state.env != env {
+                return;
+            }
+            state.chunk_requests = state.chunk_requests.saturating_add(1);
+            self.schedule_stream_chunk(stream_id);
+            return;
+        }
+        if let Some(pending) = self.pending_streams.get_mut(&stream_id) {
+            if pending.content_process != content_process || pending.env != env {
+                return;
+            }
+            if !pending.canceled {
+                pending.chunk_requests = pending.chunk_requests.saturating_add(1);
+            }
+            return;
+        }
+        if !self.has_pending_get_stream(content_process, env, stream_id) {
+            return;
+        }
+        self.pending_streams.insert(
+            stream_id,
+            PendingStream {
+                content_process,
+                env,
+                chunk_requests: 1,
+                canceled: false,
+            },
+        );
+    }
+
+    fn has_pending_get_stream(
+        &self,
+        content_process: Uuid,
+        env: EventLoopId,
+        stream_id: FileSystemId,
+    ) -> bool {
+        let matches = |request: &FileSystemRequest| match request {
+            FileSystemRequest::GetStream {
+                content_process: request_process,
+                env: request_env,
+                stream_id: request_stream_id,
+                ..
+            } => {
+                *request_process == content_process
+                    && *request_env == env
+                    && *request_stream_id == stream_id
+            }
+            _ => false,
+        };
+        if self
+            .blocked_requests
+            .iter()
+            .any(|pending| matches(&pending.request))
+        {
+            return true;
+        }
+        self.storage_key_queues.values().any(|queue| {
+            if let Some(ActiveOperation::GetStream {
+                content_process: active_process,
+                env: active_env,
+                stream_id: active_stream_id,
+                ..
+            }) = &queue.active_operation
+                && *active_process == content_process
+                && *active_env == env
+                && *active_stream_id == stream_id
+            {
+                return true;
+            }
+            queue
+                .queue
+                .iter()
+                .any(|queued| match queued.operation.as_ref() {
+                    Some(FileSystemOperation::Request(request)) => matches(request),
+                    _ => false,
+                })
+        })
+    }
+
+    pub(super) fn take_canceled_pending_stream(
+        &mut self,
+        content_process: Uuid,
+        env: EventLoopId,
+        stream_id: FileSystemId,
+    ) -> bool {
+        let canceled = self.pending_streams.get(&stream_id).is_some_and(|pending| {
+            pending.content_process == content_process && pending.env == env && pending.canceled
+        });
+        if canceled {
+            self.pending_streams.remove(&stream_id);
+        }
+        canceled
+    }
+
+    /// Cancels an active or pending blob read when the readable stream is canceled.
     pub(super) fn cancel_stream(
         &mut self,
         content_process: Uuid,
         env: EventLoopId,
         stream_id: FileSystemId,
     ) {
-        let Some(state) = self.reads.get(&stream_id) else {
-            return;
-        };
-        if state.content_process != content_process || state.env != env {
+        if let Some(state) = self.reads.get(&stream_id) {
+            if state.content_process != content_process || state.env != env {
+                return;
+            }
+            let key = state.storage_key.clone();
+            self.trace_event(
+                &key,
+                "CancelStream",
+                vec![env.to_string(), stream_id.to_string()],
+            );
+            let state = self
+                .reads
+                .remove(&stream_id)
+                .expect("stream read state exists");
+            self.begin_touched();
+            self.release_stream_locks(&state);
+            self.assert_invariants();
             return;
         }
-        let key = state.storage_key.clone();
-        self.trace_event(
-            &key,
-            "CancelStream",
-            vec![env.to_string(), stream_id.to_string()],
-        );
-        let state = self
-            .reads
-            .remove(&stream_id)
-            .expect("stream read state exists");
-        self.begin_touched();
-        self.release_stream_locks(&state);
-        self.assert_invariants();
+        if !self.has_pending_get_stream(content_process, env, stream_id) {
+            return;
+        }
+        let pending = self
+            .pending_streams
+            .entry(stream_id)
+            .or_insert(PendingStream {
+                content_process,
+                env,
+                chunk_requests: 0,
+                canceled: false,
+            });
+        if pending.content_process == content_process && pending.env == env {
+            pending.canceled = true;
+            pending.chunk_requests = 0;
+        }
     }
 }
