@@ -102,18 +102,11 @@ pub fn run_net_process_with_server(
         copy_completion_receiver,
     );
 
-    // Main-loop sequence of the messages this loop receives.  The file system
-    // and Indexed Database managers pass it to their FileSystemCopy trace
-    // events so the model checks that a record's copy precedes the entry's
-    // execute request and any later file system request
-    // (verification/tla_specs/FileSystemCopy.tla).
-    let mut sequence: u64 = 0;
     let loop_result: Result<(), String> = loop {
         crossbeam_channel::select! {
             recv(request_receiver) -> incoming => {
                 match incoming {
                     Ok(incoming) => {
-                        sequence += 1;
                         let request = incoming.payload;
                         match request {
                             Request::SetTraceSender(sender) => {
@@ -214,7 +207,7 @@ pub fn run_net_process_with_server(
                                 }
                             }
                             Request::IndexedDb(indexeddb_request) => {
-                                indexed_db.handle_request(indexeddb_request, sequence);
+                                indexed_db.handle_request(indexeddb_request);
                             }
                             Request::CopyIdbRecord {
                                 content_process,
@@ -226,7 +219,6 @@ pub fn run_net_process_with_server(
                                 let key = IdbStateId::new(factory, request);
                                 if let Some(copy) = file_system_copy.clone() {
                                     if let Err(error) = copy.copy_record_for_storage(
-                                        sequence,
                                         key,
                                         content_process,
                                         storage_key,
@@ -249,7 +241,7 @@ pub fn run_net_process_with_server(
                                 }
                             }
                             Request::FileSystem(request) => {
-                                file_system.handle_request(request, sequence);
+                                file_system.handle_request(request);
                             }
                             Request::RegisterContentProcess { content_process } => {
                                 indexed_db.register_content_process(content_process);

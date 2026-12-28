@@ -676,9 +676,14 @@ Init ==
     \*   processed     #request-processed-flag
     \*   result        the |result| of step 5.2: "success", "error" or
     \*                 "aborted" for step 5 of "abort a transaction"
+    \*   copyState     whether a referenced-file copy is needed and where it
+    \*                 stands: "none" (no copy), "waiting" (the execute request
+    \*                 arrived before the copied bytes), "parked" (the copied
+    \*                 bytes arrived before the execute request), or "ready"
+    \*                 (both have arrived)
     /\ requests = [req \in RequestIds |->
           [used |-> FALSE, transaction |-> 1, processed |-> FALSE,
-           result |-> "none"]]
+           result |-> "none", copyState |-> "none"]]
 
     \* An IDBOpenDBRequest, https://w3c.github.io/IndexedDB/#request-open-request
     \* and https://w3c.github.io/IndexedDB/#idbrequest
@@ -918,14 +923,35 @@ AddToParallelRequestList(message) ==
     IN
     /\ IF IsLive(tx)
        THEN /\ requests' = [requests EXCEPT ![req] =
-                  [used |-> TRUE, transaction |-> tx, processed |-> FALSE,
-                   result |-> "none"]]
+                  [requests[req] EXCEPT !.used = TRUE,
+                                          !.transaction = tx,
+                                          !.processed = FALSE,
+                                          !.result = "none"]]
             /\ transactions' = [transactions EXCEPT
                   ![tx].pendingRequests = Append(Without(@, req), req),
                   ![tx].requestList = Append(@, req)]
        ELSE UNCHANGED << requests, transactions >>
     /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
                     taskQueues >>
+
+\* A request whose stored value references file bytes arrives while content's
+\* copy command waits on the file system queue. The copy result can arrive
+\* before or after this request; whichever arrives first waits for the second.
+CopyRequested(req) ==
+    /\ requests[req].copyState \in {"none", "parked"}
+    /\ requests' = [requests EXCEPT ![req].copyState =
+          IF requests[req].copyState = "parked" THEN "ready" ELSE "waiting"]
+    /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
+                    transactions, parallelQueue, taskQueues >>
+
+\* The file system queue reports the copied record for a copy-backed request.
+CopyBytesDelivered(req, result) ==
+    /\ result \in {"ok", "error"}
+    /\ requests[req].copyState \in {"none", "waiting"}
+    /\ requests' = [requests EXCEPT ![req].copyState =
+          IF requests[req].copyState = "waiting" THEN "ready" ELSE "parked"]
+    /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
+                    transactions, parallelQueue, taskQueues >>
 
 RequestEventFinished(message) ==
     LET tx == message.transaction
@@ -1396,6 +1422,7 @@ DispatchExecuteRequest(tx, req) ==
     /\ transactions[tx].pendingRequests # <<>>
     /\ Head(transactions[tx].pendingRequests) = req
     /\ req # 0
+    /\ requests[req].copyState \notin {"waiting", "parked"}
     /\ CanDispatchRequest(tx)
     /\ transactions' = [transactions EXCEPT ![tx].jobInFlight = TRUE]
     /\ UNCHANGED << openRequests, connectionQueues, databases, connections,
@@ -1520,6 +1547,9 @@ ParallelStep ==
                   \/ ExecuteRequest(tx)
                   \/ AutomaticallyCommitATransaction(tx)
                   \/ WriteOutstandingChanges(tx)
+             \/ \E req \in RequestIds : CopyRequested(req)
+             \/ \E req \in RequestIds, result \in {"ok", "error"} :
+                  CopyBytesDelivered(req, result)
           /\ UNCHANGED transactionCount
     /\ UNCHANGED << scriptObjects, dispatchingTasks >>
 
@@ -2049,6 +2079,8 @@ TypeOK ==
           /\ idbTransactions[tx].requestCount \in 0..MaxRequests + 1
     /\ \A p \in PromiseIds :
           promises[p].state \in {"none", "pending", "fulfilled", "rejected"}
+    /\ \A req \in RequestIds :
+          requests[req].copyState \in {"none", "waiting", "parked", "ready"}
 
 \* Indexes belong to existing stores, and an absent database is empty.
 DatabasesWellFormed ==
@@ -2067,6 +2099,19 @@ QueuesWellFormed ==
             LET open == connectionQueues[dbId][i] IN
             /\ RequestedDatabase(open) = dbId
             /\ i > 1 => openRequests[open].step = "queued"
+
+\* A copy-backed request succeeds or is dispatched only once both its execute
+\* request and its copied bytes have arrived.
+CopyPairingWellFormed ==
+    /\ \A req \in RequestIds :
+          requests[req].processed /\ requests[req].result = "success" =>
+              requests[req].copyState \notin {"waiting", "parked"}
+    /\ \A tx \in TransactionIds :
+          IF transactions[tx].pendingRequests = <<>>
+          THEN TRUE
+          ELSE ~transactions[tx].jobInFlight \/
+               requests[Head(transactions[tx].pendingRequests)].copyState
+                    \in {"none", "ready"}
 
 \* A live upgrade transaction has the database to itself.
 UpgradeIsExclusive ==

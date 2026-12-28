@@ -691,7 +691,7 @@ impl FileSystemManager {
                 .queue
                 .iter()
                 .any(|queued| match queued.operation.as_ref() {
-                    Some(FileSystemOperation::Request { request, .. }) => matches(request),
+                    Some(FileSystemOperation::Request(request)) => matches(request),
                     _ => false,
                 })
         })

@@ -94,9 +94,8 @@ arrive: an execute request that arrives first waits in
 `pending_copy_requests`, and a copy result that arrives first waits in
 `completed_copies`; a request whose transaction was dropped or ended before
 the result arrives records the id in `dropped_copy_requests` so the late
-result is discarded.  The pair is modelled by
-`verification/tla_specs/FileSystemCopy.tla`; see `verification/README.md`
-("FileSystemCopy scope") for the model.
+result is discarded.  The pair is modelled on the request's copy state in
+`verification/tla_specs/IndexedDB.tla`; see `verification/README.md`.
 
 The user agent sends `ReleaseContentProcess` when a content process exits, so
 net releases the locks and jobs of every environment in that process.

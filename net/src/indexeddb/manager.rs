@@ -241,12 +241,8 @@ struct RequestState {
 
 /// Commands the net main loop sends to the IndexedDB manager thread.
 pub(crate) enum ManagerCommand {
-    /// One content-to-net Indexed Database message, with the net main loop's
-    /// file system ordering sequence.
-    Request {
-        request: IndexedDbRequest,
-        sequence: u64,
-    },
+    /// One content-to-net Indexed Database message.
+    Request(IndexedDbRequest),
 
     /// Replace the TLA tracer as configured by the user agent.
     SetTracer(TLATracer),
@@ -298,11 +294,11 @@ impl IndexedDbHandle {
         }
     }
 
-    pub(crate) fn handle_request(&self, request: IndexedDbRequest, sequence: u64) {
+    pub(crate) fn handle_request(&self, request: IndexedDbRequest) {
         let Some(sender) = &self.sender else {
             return;
         };
-        if let Err(error) = sender.send(ManagerCommand::Request { request, sequence }) {
+        if let Err(error) = sender.send(ManagerCommand::Request(request)) {
             log::error!("failed to send IndexedDB request to manager thread: {error}");
         }
     }
@@ -375,9 +371,7 @@ fn run_manager(
             }
             recv(receiver) -> command => {
                 match command {
-                    Ok(ManagerCommand::Request { request, sequence }) => {
-                        manager.handle_request(request, sequence)
-                    }
+                    Ok(ManagerCommand::Request(request)) => manager.handle_request(request),
                     Ok(ManagerCommand::SetTracer(tracer)) => manager.set_tracer(tracer),
                     Ok(ManagerCommand::RegisterContentProcess(content_process)) => {
                         manager.register_content_process(content_process)
@@ -446,10 +440,6 @@ pub(crate) struct IndexedDbManager {
     /// Copy-backed requests dropped before their result arrived; the late result
     /// is discarded instead of parked.
     dropped_copy_requests: HashSet<IdbStateId>,
-
-    /// Copy-backed requests whose execute request arrived and that have not been
-    /// dispatched or cleaned up.
-    copy_backed_requests: HashSet<IdbStateId>,
 }
 
 impl IndexedDbManager {
@@ -470,7 +460,6 @@ impl IndexedDbManager {
             pending_copy_requests: HashSet::new(),
             completed_copies: HashMap::new(),
             dropped_copy_requests: HashSet::new(),
-            copy_backed_requests: HashSet::new(),
         }
     }
 
@@ -486,8 +475,8 @@ impl IndexedDbManager {
         let result_label = if result.is_ok() { "ok" } else { "error" };
         verification::tla_log!(
             self.tracer,
-            -> "FileSystemCopy",
-            "CopyDelivered",
+            -> "IndexedDB",
+            "CopyBytesDelivered",
             trace_state_id(request_id),
             result_label,
         );
@@ -508,17 +497,9 @@ impl IndexedDbManager {
         self.completed_copies.insert(request_id, result);
     }
 
-    /// Emits the model's dropped-execute event and discards the request's copy
-    /// result, whether it is already parked or arrives later.
-    fn abandon_copy_request(&mut self, request_id: IdbStateId, sequence: u64) {
-        verification::tla_log!(
-            self.tracer,
-            -> "FileSystemCopy",
-            "ExecuteRequestDropped",
-            sequence,
-            trace_state_id(request_id),
-        );
-        self.copy_backed_requests.remove(&request_id);
+    /// Discards the request's copy result, whether it is already parked or
+    /// arrives later.
+    fn abandon_copy_request(&mut self, request_id: IdbStateId) {
         self.pending_copy_requests.remove(&request_id);
         if self.completed_copies.remove(&request_id).is_none() {
             self.dropped_copy_requests.insert(request_id);
@@ -589,7 +570,7 @@ impl IndexedDbManager {
     }
 
     /// Routes one content-to-net Indexed Database message into the parallel state.
-    pub(crate) fn handle_request(&mut self, request: IndexedDbRequest, sequence: u64) {
+    pub(crate) fn handle_request(&mut self, request: IndexedDbRequest) {
         match request {
             IndexedDbRequest::ForceCloseDatabaseConnection {
                 factory,
@@ -775,7 +756,6 @@ impl IndexedDbManager {
                 source,
                 operation,
                 pending_copy,
-                sequence,
             ),
             IndexedDbRequest::CommitTransaction {
                 reply, transaction, ..
@@ -1009,7 +989,6 @@ impl IndexedDbManager {
         source: IdbSource,
         mut operation: IdbOperation,
         pending_copy: bool,
-        sequence: u64,
     ) {
         let request_id = IdbStateId::new(reply.factory, request);
         let transaction_id = IdbStateId::new(reply.factory, transaction);
@@ -1018,6 +997,14 @@ impl IndexedDbManager {
             trace_state_id(request_id),
             trace_state_id(transaction_id)
         );
+        if pending_copy {
+            verification::tla_log!(
+                self.tracer,
+                -> "IndexedDB",
+                "CopyRequested",
+                trace_state_id(request_id),
+            );
+        }
         if !self.transactions.contains_key(&transaction_id) {
             // Note: a forced close can remove the transaction before a late
             // execute_request message arrives; the message is dropped.
@@ -1027,7 +1014,7 @@ impl IndexedDbManager {
                 trace_state_id(transaction_id)
             );
             if pending_copy {
-                self.abandon_copy_request(request_id, sequence);
+                self.abandon_copy_request(request_id);
             }
             return;
         }
@@ -1045,21 +1032,13 @@ impl IndexedDbManager {
                 // The copy command arrived through the main loop before this
                 // execute request, so its result is either already parked here or
                 // still in flight; the request waits for it in either case.
-                verification::tla_log!(
-                    self.tracer,
-                    -> "FileSystemCopy",
-                    "ExecuteRequested",
-                    sequence,
-                    trace_state_id(request_id),
-                );
-                self.copy_backed_requests.insert(request_id);
                 if let Some(result) = self.completed_copies.remove(&request_id) {
                     apply_copy_result(&mut operation, result);
                 } else {
                     self.pending_copy_requests.insert(request_id);
                 }
             } else {
-                self.abandon_copy_request(request_id, sequence);
+                self.abandon_copy_request(request_id);
             }
         }
         if active {
@@ -1412,6 +1391,29 @@ impl IndexedDbManager {
     /// content event loop's messages and tasks; each message handler checks
     /// its part where a message arrives.
     fn assert_parallel_state_invariants(&self) {
+        // CopyPairingWellFormed: a request waiting for copied bytes has a pending
+        // operation, and a parked copy result belongs to a request whose execute
+        // request has not arrived.
+        for request in &self.pending_copy_requests {
+            assert!(
+                self.pending_operations.contains_key(request),
+                "CopyPairingWellFormed: waiting request {} has no pending operation",
+                trace_state_id(*request)
+            );
+        }
+        for request in self.completed_copies.keys() {
+            assert!(
+                !self.pending_operations.contains_key(request),
+                "CopyPairingWellFormed: parked copy result for {} already has its execute request",
+                trace_state_id(*request)
+            );
+            assert!(
+                !self.dropped_copy_requests.contains(request),
+                "CopyPairingWellFormed: parked copy result for {} is marked dropped",
+                trace_state_id(*request)
+            );
+        }
+
         // QueuesWellFormed
         let mut queued = HashSet::new();
         for ((storage_key, name), queue) in &self.connection_queues {
@@ -2681,14 +2683,6 @@ impl IndexedDbManager {
             trace_state_id(id),
             trace_state_id(request)
         );
-        if self.copy_backed_requests.remove(&request) {
-            verification::tla_log!(
-                self.tracer,
-                -> "FileSystemCopy",
-                "ExecuteRequestDispatched",
-                trace_state_id(request),
-            );
-        }
         self.pool.submit(DatabaseJob::ExecuteRequest {
             transaction: id,
             request,
@@ -3335,19 +3329,10 @@ impl IndexedDbManager {
             self.pending_operations.remove(&request);
             let awaiting_copy = self.pending_copy_requests.remove(&request);
             let parked_copy = self.completed_copies.remove(&request).is_some();
-            if self.copy_backed_requests.remove(&request) {
-                // The transaction ended before the copy-backed request was
-                // dispatched; its copy result is discarded if it is still in
-                // flight.
-                verification::tla_log!(
-                    self.tracer,
-                    -> "FileSystemCopy",
-                    "CopyRequestAbandoned",
-                    trace_state_id(request),
-                );
-                if awaiting_copy || parked_copy {
-                    self.dropped_copy_requests.insert(request);
-                }
+            if awaiting_copy || parked_copy {
+                // The transaction ended before the request consumed its copy
+                // result; discard the result if it is still in flight.
+                self.dropped_copy_requests.insert(request);
             }
         }
         self.transactions.remove(&id);

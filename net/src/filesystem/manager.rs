@@ -117,10 +117,7 @@ enum FileSystemOperation {
     LoadStorageKey {
         storage_key: String,
     },
-    Request {
-        request: FileSystemRequest,
-        sequence: u64,
-    },
+    Request(FileSystemRequest),
     BlobFetch(BlobFetchRequest),
     CopyRecord(CopyRecordRequest),
     ReleaseEnvironmentForStorageKey {
@@ -301,10 +298,7 @@ enum ChildPreparation {
 
 type RemoveEntryPreparation = (Vec<Entry>, Vec<PathBuf>, PathBuf, String, Vec<u8>);
 pub(crate) enum ManagerCommand {
-    Request {
-        request: FileSystemRequest,
-        sequence: u64,
-    },
+    Request(FileSystemRequest),
     RegisterContentProcess(Uuid),
     AuthorizeStorageKey {
         content_process: Uuid,
@@ -314,7 +308,6 @@ pub(crate) enum ManagerCommand {
     /// storage; the result is delivered on `reply` keyed by the execute request
     /// the copied record belongs to.
     CopyRecordForStorage {
-        sequence: u64,
         key: IdbStateId,
         content_process: Uuid,
         storage_key: String,
@@ -345,14 +338,12 @@ impl FileSystemCopyHandle {
     /// keyed by `key`.
     pub(crate) fn copy_record_for_storage(
         &self,
-        sequence: u64,
         key: IdbStateId,
         content_process: Uuid,
         storage_key: String,
         record: SerializedRecord,
     ) -> Result<(), FileSystemError> {
         if let Err(error) = self.sender.send(ManagerCommand::CopyRecordForStorage {
-            sequence,
             key,
             content_process,
             storage_key,
@@ -404,11 +395,11 @@ impl FileSystemHandle {
             .map_err(|error| format!("failed to send blob fetch to file system manager: {error}"))
     }
 
-    pub(crate) fn handle_request(&self, request: FileSystemRequest, sequence: u64) {
+    pub(crate) fn handle_request(&self, request: FileSystemRequest) {
         let Some(sender) = &self.sender else {
             return;
         };
-        if let Err(error) = sender.send(ManagerCommand::Request { request, sequence }) {
+        if let Err(error) = sender.send(ManagerCommand::Request(request)) {
             log::error!("failed to send file system request to manager thread: {error}");
         }
     }
@@ -483,8 +474,8 @@ fn run_manager(root: PathBuf, receiver: Receiver<ManagerCommand>) {
         crossbeam_channel::select! {
             recv(receiver) -> command => {
                 match command {
-                    Ok(ManagerCommand::Request { request, sequence }) => {
-                        manager.enqueue_request(request, sequence);
+                    Ok(ManagerCommand::Request(request)) => {
+                        manager.enqueue_request(request);
                     }
                     Ok(ManagerCommand::RegisterContentProcess(content_process)) => {
                         manager.register_content_process(content_process)
@@ -494,21 +485,12 @@ fn run_manager(root: PathBuf, receiver: Receiver<ManagerCommand>) {
                         storage_key,
                     }) => manager.authorize_storage_key(content_process, storage_key),
                     Ok(ManagerCommand::CopyRecordForStorage {
-                        sequence,
                         key,
                         content_process,
                         storage_key,
                         record,
                         reply,
                     }) => {
-                        verification::tla_log!(
-                            manager.tracer,
-                            -> "FileSystemCopy",
-                            "CopyEnqueued",
-                            storage_key.clone(),
-                            sequence,
-                            key.trace_label(),
-                        );
                         let storage_key = storage_key.clone();
                         manager.enqueue_operation(
                             storage_key,
@@ -1140,7 +1122,7 @@ impl FileSystemManager {
         self.send_task(reply, FileSystemTask::Settle { call, result });
     }
 
-    fn enqueue_request(&mut self, request: FileSystemRequest, sequence: u64) {
+    fn enqueue_request(&mut self, request: FileSystemRequest) {
         let request = match request {
             FileSystemRequest::ReleaseEnvironment {
                 content_process,
@@ -1178,17 +1160,7 @@ impl FileSystemManager {
             self.environment_storage_keys
                 .insert((content_process, env), storage_key.clone());
         }
-        verification::tla_log!(
-            self.tracer,
-            -> "FileSystemCopy",
-            "FileSystemRequestEnqueued",
-            storage_key.clone(),
-            sequence,
-        );
-        self.enqueue_operation(
-            storage_key,
-            FileSystemOperation::Request { request, sequence },
-        );
+        self.enqueue_operation(storage_key, FileSystemOperation::Request(request));
     }
 
     fn request_storage_key(&self, request: &FileSystemRequest) -> String {
@@ -1395,27 +1367,13 @@ impl FileSystemManager {
                 );
                 Some(ActiveOperation::LoadStorageKey)
             }
-            FileSystemOperation::Request { request, sequence } => {
-                verification::tla_log!(
-                    self.tracer,
-                    -> "FileSystemCopy",
-                    "FileSystemRequestStarted",
-                    storage_key.to_owned(),
-                    sequence,
-                );
+            FileSystemOperation::Request(request) => {
                 self.begin_request(storage_key, operation_id, request)
             }
             FileSystemOperation::BlobFetch(request) => {
                 self.begin_blob_fetch(storage_key, operation_id, request)
             }
             FileSystemOperation::CopyRecord(request) => {
-                verification::tla_log!(
-                    self.tracer,
-                    -> "FileSystemCopy",
-                    "CopyStarted",
-                    storage_key.to_owned(),
-                    request.key.trace_label(),
-                );
                 self.begin_copy_record(storage_key, operation_id, request)
             }
             FileSystemOperation::ReleaseEnvironmentForStorageKey {

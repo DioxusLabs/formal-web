@@ -247,9 +247,8 @@ navigate "verification/filesystem-trace-page.html"
 settle 40
 
 # A page that puts a file-referenced record into IndexedDB while a later file
-# system request arrives, so the content-issued file copy is ordered on the
-# file system queue ahead of the later request and paired with the execute
-# request.
+# system request arrives, so the trace records the copy-backed execute request
+# pairing with the content-issued copy result.
 navigate "verification/filesystem-copy-trace-page.html"
 settle 30
 
