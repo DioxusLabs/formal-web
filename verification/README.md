@@ -6,7 +6,7 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 - Trace specs live under `verification/tla_specs/`, and recorded NDJSON logs plus TLC working files live in temporary directories that are removed after validation.
 - `VerificationRun::finish()` requires all top-level `TraceSender` clones to be dropped so shutdown can observe channel closure and complete.
 - Verification uses the local TLA+ Toolbox jar at `/Applications/TLA+ Toolbox.app/Contents/Eclipse/tla2tools.jar` by default.
-- `./verification/verify-specs.sh` is the canonical end-to-end verification: it starts the embedder headless with TLA+ tracing, runs a WebDriver session through the trace pages under `verification/` (a page with a nested iframe, the port workflow page, a page whose canvas commits outrun a blocked content event loop, a page playing a video, a page with a pending animation frame callback, a page whose worker canvas outruns a blocked document, a page whose child navigables navigate concurrently, a page whose document load lifecycle — a head style sheet, a deferred external script, two delayed images — the Navigation model records, and a page that drives the File System workflow in a window and a dedicated worker), collects trace events, and validates all specs (Navigation, RenderingOpportunity, …) against their models. Each page is settled before the next navigation, since a page reached by the next navigation stops recording its step.
+- `./verification/verify-specs.sh` is the canonical end-to-end verification: it starts the embedder headless with TLA+ tracing, runs a WebDriver session through the trace pages under `verification/` (a page with a nested iframe, the port workflow page, a page whose canvas commits outrun a blocked content event loop, a page playing a video, a page with a pending animation frame callback, a page whose worker canvas outruns a blocked document, a page whose child navigables navigate concurrently, a page whose document load lifecycle — a head style sheet, a deferred external script, two delayed images — the Navigation model records, a page that drives the File System workflow in a window and a dedicated worker, and a page that puts a file-referenced record into IndexedDB while a later file system request arrives), collects trace events, and validates all specs (Navigation, RenderingOpportunity, …) against their models. Each page is settled before the next navigation, since a page reached by the next navigation stops recording its step.
 - Both verification scripts rebuild every helper they spawn (embedder, content, net, graphics); keep that list complete, since a stale helper can leave the embedder blocked in shutdown (see `AGENTS.md`, "IPC wire format consistency").
 - `webdriver-screenshot-check` decodes WebDriver screenshots with the `image`
   crate, which no other target in this crate uses. It is therefore behind the
@@ -25,6 +25,7 @@ The verification crate owns trace recording, TLA+ validation, and the shutdown w
 | `IndexedDB` | content `IDBFactoryOpen`/`IDBFactoryDeleteDatabase`/`IDBFactoryDatabases`/`IDBDatabaseTransaction`/`IDBDatabaseClose`/`IDBDatabaseCreateObjectStore`/`IDBDatabaseDeleteObjectStore`/`IDBObjectStoreCreateIndex`/`IDBObjectStoreDeleteIndex`/`IDBTransactionCommit`/`IDBTransactionAbort`/`AsynchronouslyExecuteRequest`/`AsynchronouslyExecuteRequestAgain`, net `AddToConnectionQueue`/`CreateTransaction`/`UpdateParallelStoreAndIndexSets`/`AddToParallelRequestList`/`DispatchExecuteRequest`/`BeginCommitATransaction`/`AbortATransaction`/`RecordTransactionCommitted`/`SetClosePendingFlag`/`RecordDispatchedVersionChangeEvent`/`SnapshotTheSetOfDatabases`/`DescribeDatabase`/`CompleteDescribeDatabase`/`OpenADatabaseConnection`/`DeleteADatabase`/`WaitForAllEventsToBeFired`/`UpgradeADatabase`/`ExecuteRequest`/`StartATransaction`/`WriteOutstandingChanges`/`WaitForUpgradeTransactionToFinish`/`FinishDeletingADatabase`/`CloseADatabaseConnection`/`ForceCloseADatabaseConnection`/`RequestEventFinished`/`TransactionInactive`/`AutomaticallyCommitATransaction`, content `FireUpgradeNeededEvent`/`FireEventAtOpenRequest`/`FireVersionChangeEvent`/`FireASuccessEvent`/`FireAnErrorEvent`/`FireAbortErrorAtRequest`/`AbortTransactionSteps`/`FireCompleteEvent`/`FireAbortEvent`/`FireCloseEvent`/`SettlePromise`/`ReturnFromUpgradeNeededHandler`/`ReturnFromVersionChangeHandler`/`ReturnFromSuccessHandler`/`ReturnFromErrorHandler`/`ReturnFromCompleteHandler`/`ReturnFromAbortHandler`/`ReturnFromOtherHandler`/`CleanupATransaction` | the Indexed Database state machine from `IndexedDB.tla` (the design document's model): connection queues, open/upgrade/blocking waits, upgrade transactions, request execution and transaction commit, with transaction ids aliased from the implementation's ids to the model's creation sequence |
 | `MessagePort` | content `NewChannel`/`PostMessage`/`ReceiveMessage`/`Transfer`/`TransferReceive`, UA `RouteMessage`, content `RunTask` (the last two are the implementation-level routing/task events, skipped by the coarse trace consumer) | the cross-process port workflow mapped to the HTML spec's channel messaging steps: channel creation, the FIFO port message queue ordering (each `ReceiveMessage` pop is checked against the abstract queue head), and the transfer/transfer-receive transitions |
 | `FileSystem` | content `StorageManagerGetDirectory`/`FileSystemDirectoryHandleGetFileHandle`/`FileSystemDirectoryHandleRemoveEntry`/`FileSystemFileHandleCreateWritable`/`WriteAChunkWithBufferSource`/`WriteAChunkWithFile`/`CloseAlgorithm`/`WriteAChunkRejectedInScript`/`WritableStreamAbort`/`FileSystemFileHandleCreateSyncAccessHandle`/`FileSystemSyncAccessHandleRead`/`FileSystemSyncAccessHandleWrite`/`FileSystemSyncAccessHandleClose`/`FileSystemFileHandleGetFile`/`BlobGetStream`/`RunTask`/`ResumeWorker`/`Unload`, net `StartFileSystemOperation`/`GetDirectorySteps`/`GetFileHandleSteps`/`RemoveEntrySteps`/`CreateWritableSteps`/`WriteAChunkSteps`/`WriteCopyChunk`/`CloseAlgorithmSteps`/`AbortAlgorithmSteps`/`CreateSyncAccessHandleSteps`/`ReadSteps`/`WriteSteps`/`CloseSteps`/`GetFileSteps`/`GetStreamSteps`/`ReadChunk`/`ReleaseEnvironment` | the File System Standard state machine from `FileSystem.tla`: per-storage-key file system queues and worker-pool operation dispatch/completion, locators, entries and locks, writable streams, sync access handles, get stream reads, script/parallel task queues and worker resumption, in a window, a child frame on a second storage key, and a dedicated worker |
+| `FileSystemBarrier` | net `BarrierBegin`/`RequestBlocked`/`RequestEnqueued`/`CopyRecordEnqueued`/`BarrierReleased`/`BlockedRequestEnqueued` | the net main loop's sequence barriers from `FileSystemBarrier.tla`: a file system request with a sequence larger than a pending barrier waits until that barrier is released, a copied IndexedDB record is enqueued before any request the barrier blocked, and blocked requests drain in arrival order |
 
 ### Navigation scope
 
@@ -426,6 +427,29 @@ File chunks, close, rejected write, abort, getFile, get stream, removeEntry),
 a child frame on its own file URL with a second storage key, and a data-URL
 dedicated worker that creates a sync access handle and runs write, read and
 close.
+
+### FileSystemBarrier scope
+
+`FileSystemBarrier.tla` models the sequence barriers that the net main loop
+uses to order an IndexedDB record's file copy against later file system
+requests.  The file system manager emits the trace events from its manager
+thread: `BarrierBegin` when `ManagerCommand::Barrier` adds a sequence,
+`RequestBlocked` or `RequestEnqueued` when a file system request arrives,
+`CopyRecordEnqueued` when a copy is enqueued for a barrier, `BarrierReleased`
+when a barrier is released without a copy, and `BlockedRequestEnqueued` for
+each parked request that becomes unblocked.  The model keeps the pending
+barrier set, the parked request sequence, the request arrival set and the
+enqueued-operation sequence; its invariants check that no request is
+enqueued behind a smaller pending barrier, that every arrived request is
+either parked or enqueued, and that a copied record precedes every enqueued
+request whose sequence is larger than its barrier.
+
+`verification/filesystem-barrier-trace-page.html` creates a file, stores a
+plain record without a copy, then stores a large plain record followed in the
+same task by a record containing the file and a file system request.  The
+large record keeps the IndexedDB manager busy while the later file system
+request reaches the file system manager, so the trace records a blocked
+request released after the copy is enqueued.
 
 ### Adding a spec
 

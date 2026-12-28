@@ -1,11 +1,13 @@
 //! <https://fs.spec.whatwg.org/#api-filesystemhandle>
 
-use crate::filesystem::realm::start_iteration_call;
 use crate::webidl::{AsyncValueIterable, create_value_async_iterator};
 use ipc_messages::filesystem::{FileSystemId, FileSystemRequest, SignedLocator};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
-use crate::filesystem::realm::{PromiseKind, start_file_system_call, with_file_system_realm};
+use crate::filesystem::realm::{
+    PromiseKind, create_file_system_promise, dispatch_file_system_call, file_system_realm_info,
+    with_file_system_realm,
+};
 use crate::js::Types;
 use crate::js::platform_objects::log_tla_event_with_environment;
 
@@ -60,8 +62,10 @@ impl FileSystemHandle {
         // (net/src/filesystem/manager.rs::same_entry).
         // Step 4: Return p.
         let first = self.locator.clone();
-        start_file_system_call(ec, PromiseKind::Value, |info, call| {
-            FileSystemRequest::IsSameEntry {
+        let (promise, pending) = create_file_system_promise(ec, PromiseKind::Value)?;
+        let call = pending.call_id();
+        let request = match file_system_realm_info(ec)? {
+            Ok(info) => FileSystemRequest::IsSameEntry {
                 reply: info.reply.clone(),
                 call,
                 content_process: info.content_process,
@@ -69,8 +73,14 @@ impl FileSystemHandle {
                 storage_key: info.storage_key.clone(),
                 first,
                 second: other,
+            },
+            Err(error) => {
+                pending.reject_with_error(ec, &error)?;
+                return Ok(promise);
             }
-        })
+        };
+        dispatch_file_system_call(ec, pending, request)?;
+        Ok(promise)
     }
 }
 
@@ -95,16 +105,24 @@ impl FileSystemFileHandle {
             "FileSystemFileHandleGetFile",
             vec![locator.name()],
         );
-        start_file_system_call(ec, PromiseKind::Value, |info, call| {
-            FileSystemRequest::GetFile {
+        let (promise, pending) = create_file_system_promise(ec, PromiseKind::Value)?;
+        let call = pending.call_id();
+        let request = match file_system_realm_info(ec)? {
+            Ok(info) => FileSystemRequest::GetFile {
                 reply: info.reply.clone(),
                 call,
                 content_process: info.content_process,
                 env: info.env,
                 storage_key: info.storage_key.clone(),
                 locator,
+            },
+            Err(error) => {
+                pending.reject_with_error(ec, &error)?;
+                return Ok(promise);
             }
-        })
+        };
+        dispatch_file_system_call(ec, pending, request)?;
+        Ok(promise)
     }
 
     /// <https://fs.spec.whatwg.org/#dom-filesystemfilehandle-createwritable>
@@ -130,8 +148,10 @@ impl FileSystemFileHandle {
             "FileSystemFileHandleCreateWritable",
             vec![locator.name(), keep_existing_data.to_string()],
         );
-        start_file_system_call(ec, PromiseKind::Value, |info, call| {
-            FileSystemRequest::CreateWritable {
+        let (promise, pending) = create_file_system_promise(ec, PromiseKind::Value)?;
+        let call = pending.call_id();
+        let request = match file_system_realm_info(ec)? {
+            Ok(info) => FileSystemRequest::CreateWritable {
                 reply: info.reply.clone(),
                 call,
                 content_process: info.content_process,
@@ -139,8 +159,14 @@ impl FileSystemFileHandle {
                 storage_key: info.storage_key.clone(),
                 locator,
                 keep_existing_data,
+            },
+            Err(error) => {
+                pending.reject_with_error(ec, &error)?;
+                return Ok(promise);
             }
-        })
+        };
+        dispatch_file_system_call(ec, pending, request)?;
+        Ok(promise)
     }
 
     /// <https://fs.spec.whatwg.org/#dom-filesystemfilehandle-createsyncaccesshandle>
@@ -165,16 +191,24 @@ impl FileSystemFileHandle {
             "FileSystemFileHandleCreateSyncAccessHandle",
             vec![locator.name()],
         );
-        start_file_system_call(ec, PromiseKind::Value, |info, call| {
-            FileSystemRequest::CreateSyncAccessHandle {
+        let (promise, pending) = create_file_system_promise(ec, PromiseKind::Value)?;
+        let call = pending.call_id();
+        let request = match file_system_realm_info(ec)? {
+            Ok(info) => FileSystemRequest::CreateSyncAccessHandle {
                 reply: info.reply.clone(),
                 call,
                 content_process: info.content_process,
                 env: info.env,
                 storage_key: info.storage_key.clone(),
                 locator,
+            },
+            Err(error) => {
+                pending.reject_with_error(ec, &error)?;
+                return Ok(promise);
             }
-        })
+        };
+        dispatch_file_system_call(ec, pending, request)?;
+        Ok(promise)
     }
 }
 
@@ -201,8 +235,10 @@ impl FileSystemDirectoryHandle {
             "FileSystemDirectoryHandleGetFileHandle",
             vec![name.clone(), create.to_string()],
         );
-        start_file_system_call(ec, PromiseKind::Value, |info, call| {
-            FileSystemRequest::GetFileHandle {
+        let (promise, pending) = create_file_system_promise(ec, PromiseKind::Value)?;
+        let call = pending.call_id();
+        let request = match file_system_realm_info(ec)? {
+            Ok(info) => FileSystemRequest::GetFileHandle {
                 reply: info.reply.clone(),
                 call,
                 content_process: info.content_process,
@@ -211,8 +247,14 @@ impl FileSystemDirectoryHandle {
                 locator,
                 name,
                 create,
+            },
+            Err(error) => {
+                pending.reject_with_error(ec, &error)?;
+                return Ok(promise);
             }
-        })
+        };
+        dispatch_file_system_call(ec, pending, request)?;
+        Ok(promise)
     }
 
     /// <https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-getdirectoryhandle>
@@ -231,8 +273,10 @@ impl FileSystemDirectoryHandle {
         // (net/src/filesystem/manager.rs::get_directory_handle).
         // Step 6: Return result.
         let locator = self.handle.locator.clone();
-        start_file_system_call(ec, PromiseKind::Value, |info, call| {
-            FileSystemRequest::GetDirectoryHandle {
+        let (promise, pending) = create_file_system_promise(ec, PromiseKind::Value)?;
+        let call = pending.call_id();
+        let request = match file_system_realm_info(ec)? {
+            Ok(info) => FileSystemRequest::GetDirectoryHandle {
                 reply: info.reply.clone(),
                 call,
                 content_process: info.content_process,
@@ -241,8 +285,14 @@ impl FileSystemDirectoryHandle {
                 locator,
                 name,
                 create,
+            },
+            Err(error) => {
+                pending.reject_with_error(ec, &error)?;
+                return Ok(promise);
             }
-        })
+        };
+        dispatch_file_system_call(ec, pending, request)?;
+        Ok(promise)
     }
 
     /// <https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-removeentry>
@@ -266,8 +316,10 @@ impl FileSystemDirectoryHandle {
             "FileSystemDirectoryHandleRemoveEntry",
             vec![name.clone()],
         );
-        start_file_system_call(ec, PromiseKind::Value, |info, call| {
-            FileSystemRequest::RemoveEntry {
+        let (promise, pending) = create_file_system_promise(ec, PromiseKind::Value)?;
+        let call = pending.call_id();
+        let request = match file_system_realm_info(ec)? {
+            Ok(info) => FileSystemRequest::RemoveEntry {
                 reply: info.reply.clone(),
                 call,
                 content_process: info.content_process,
@@ -276,8 +328,14 @@ impl FileSystemDirectoryHandle {
                 locator,
                 name,
                 recursive,
+            },
+            Err(error) => {
+                pending.reject_with_error(ec, &error)?;
+                return Ok(promise);
             }
-        })
+        };
+        dispatch_file_system_call(ec, pending, request)?;
+        Ok(promise)
     }
 
     /// <https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-resolve>
@@ -291,8 +349,10 @@ impl FileSystemDirectoryHandle {
         // Note: The locator resolve algorithm runs in the network process
         // (net/src/filesystem/manager.rs::resolve_entry).
         let root = self.handle.locator.clone();
-        start_file_system_call(ec, PromiseKind::Value, |info, call| {
-            FileSystemRequest::ResolveEntry {
+        let (promise, pending) = create_file_system_promise(ec, PromiseKind::Value)?;
+        let call = pending.call_id();
+        let request = match file_system_realm_info(ec)? {
+            Ok(info) => FileSystemRequest::ResolveEntry {
                 reply: info.reply.clone(),
                 call,
                 content_process: info.content_process,
@@ -300,8 +360,14 @@ impl FileSystemDirectoryHandle {
                 storage_key: info.storage_key.clone(),
                 root,
                 child: possible_descendant,
+            },
+            Err(error) => {
+                pending.reject_with_error(ec, &error)?;
+                return Ok(promise);
             }
-        })
+        };
+        dispatch_file_system_call(ec, pending, request)?;
+        Ok(promise)
     }
 
     /// <https://fs.spec.whatwg.org/#ref-for-dfn-get-the-next-iteration-result>
@@ -317,7 +383,25 @@ impl FileSystemDirectoryHandle {
         // (net/src/filesystem/manager.rs::iterate_entry).
         // Step 3: Return promise.
         let locator = self.handle.locator.clone();
-        start_iteration_call(ec, kind, iterator_id, locator)
+        let (promise, pending) = create_file_system_promise(ec, kind)?;
+        let call = pending.call_id();
+        let request = match file_system_realm_info(ec)? {
+            Ok(info) => FileSystemRequest::IterateEntry {
+                reply: info.reply.clone(),
+                call,
+                content_process: info.content_process,
+                env: info.env,
+                storage_key: info.storage_key.clone(),
+                locator,
+                iterator_id,
+            },
+            Err(error) => {
+                pending.reject_with_error(ec, &error)?;
+                return Ok(promise);
+            }
+        };
+        dispatch_file_system_call(ec, pending, request)?;
+        Ok(promise)
     }
 }
 

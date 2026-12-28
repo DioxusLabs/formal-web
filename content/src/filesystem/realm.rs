@@ -154,26 +154,6 @@ impl FileSystemRealm {
             });
     }
 
-    pub(crate) fn take_promise(
-        &self,
-        id: FileSystemId,
-        ec: &mut dyn ExecutionContext<Types>,
-    ) -> Option<(PromiseKind, PromiseResolvers<Types>)> {
-        let position = {
-            let objects = self.objects.borrow(ec);
-            objects.iter().position(|entry| {
-                matches!(entry, FileSystemScriptObject::PendingPromise { id: entry_id, .. } if *entry_id == id)
-            })?
-        };
-        let removed = self.objects.remove(position, ec);
-        match &removed {
-            FileSystemScriptObject::PendingPromise {
-                kind, resolvers, ..
-            } => Some((*kind, resolvers.clone())),
-            _ => None,
-        }
-    }
-
     pub(crate) fn register_stream(
         &self,
         id: FileSystemId,
@@ -530,71 +510,75 @@ pub(crate) fn make_handle_object(
     }
 }
 
-pub(crate) fn start_file_system_call(
-    ec: &mut dyn ExecutionContext<Types>,
+pub(crate) struct FileSystemPendingCall {
+    call: FileSystemId,
     kind: PromiseKind,
-    build_request: impl FnOnce(&FileSystemRealmInfo, FileSystemId) -> FileSystemRequest,
-) -> Completion<JsObject, Types> {
-    let (promise_value, resolvers) = ec.new_promise_pending()?;
-    let promise_object = Types::value_as_object(&promise_value)
-        .ok_or_else(|| ec.new_type_error("new_promise_pending did not return an object"))?;
-    let (call, realm) =
-        with_file_system_realm(ec, |realm, _ec| Ok((realm.allocate_id(), realm.clone())))?;
-    realm.register_promise(call, kind, resolvers.clone(), ec);
-    match file_system_realm_info(ec)? {
-        Err(error) => {
-            drop(realm.take_promise(call, ec));
-            let reason = error_value(&error, ec);
-            let undefined = ec.value_undefined();
-            ec.call(&resolvers.reject, &undefined, &[reason])?;
-        }
-        Ok(info) => {
-            let request = build_request(&info, call);
-            if let Err(error) = send_file_system_request(ec, request) {
-                drop(realm.take_promise(call, ec));
-                let undefined = ec.value_undefined();
-                ec.call(&resolvers.reject, &undefined, &[error])?;
-            }
-        }
-    }
-    Ok(promise_object)
+    resolvers: PromiseResolvers<Types>,
+    realm: FileSystemRealm,
 }
 
-pub(crate) fn start_iteration_call(
+impl FileSystemPendingCall {
+    pub(crate) fn call_id(&self) -> FileSystemId {
+        self.call
+    }
+
+    fn register(self, ec: &mut dyn ExecutionContext<Types>) {
+        self.realm
+            .register_promise(self.call, self.kind, self.resolvers, ec);
+    }
+
+    pub(crate) fn reject_with_error(
+        self,
+        ec: &mut dyn ExecutionContext<Types>,
+        error: &FileSystemError,
+    ) -> Completion<(), Types> {
+        let reason = error_value(error, ec);
+        self.reject_with_js_value(ec, reason)
+    }
+
+    pub(crate) fn reject_with_js_value(
+        self,
+        ec: &mut dyn ExecutionContext<Types>,
+        reason: JsValue,
+    ) -> Completion<(), Types> {
+        let undefined = ec.value_undefined();
+        ec.call(&self.resolvers.reject, &undefined, &[reason])?;
+        Ok(())
+    }
+}
+
+/// Creates the promise and allocates the call id for one file system request.
+pub(crate) fn create_file_system_promise(
     ec: &mut dyn ExecutionContext<Types>,
     kind: PromiseKind,
-    iterator_id: FileSystemId,
-    locator: SignedLocator,
-) -> Completion<JsObject, Types> {
+) -> Completion<(JsObject, FileSystemPendingCall), Types> {
     let (promise_value, resolvers) = ec.new_promise_pending()?;
     let promise_object = Types::value_as_object(&promise_value)
         .ok_or_else(|| ec.new_type_error("new_promise_pending did not return an object"))?;
     let (call, realm) =
         with_file_system_realm(ec, |realm, _ec| Ok((realm.allocate_id(), realm.clone())))?;
-    realm.register_promise(call, kind, resolvers.clone(), ec);
-    match file_system_realm_info(ec)? {
-        Err(error) => {
-            drop(realm.take_promise(call, ec));
-            let reason = error_value(&error, ec);
-            let undefined = ec.value_undefined();
-            ec.call(&resolvers.reject, &undefined, &[reason])?;
+    Ok((
+        promise_object,
+        FileSystemPendingCall {
+            call,
+            kind,
+            resolvers,
+            realm,
+        },
+    ))
+}
+
+/// Sends the queued file system request, registering the promise on success or rejecting it when sending fails.
+pub(crate) fn dispatch_file_system_call(
+    ec: &mut dyn ExecutionContext<Types>,
+    pending: FileSystemPendingCall,
+    request: FileSystemRequest,
+) -> Completion<(), Types> {
+    match send_file_system_request(ec, request) {
+        Ok(()) => {
+            pending.register(ec);
+            Ok(())
         }
-        Ok(info) => {
-            let request = FileSystemRequest::IterateEntry {
-                reply: info.reply,
-                call,
-                content_process: info.content_process,
-                env: info.env,
-                storage_key: info.storage_key,
-                locator,
-                iterator_id,
-            };
-            if let Err(error) = send_file_system_request(ec, request) {
-                drop(realm.take_promise(call, ec));
-                let undefined = ec.value_undefined();
-                ec.call(&resolvers.reject, &undefined, &[error])?;
-            }
-        }
+        Err(error) => pending.reject_with_js_value(ec, error),
     }
-    Ok(promise_object)
 }

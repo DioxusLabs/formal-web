@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
 
 use ipc::SharedBytes;
 use ipc_messages::content::EventLoopId;
@@ -10,9 +9,10 @@ use ipc_messages::filesystem::{
 };
 use uuid::Uuid;
 
-use super::blob_reads::{FileReadSpec, open_reference_file};
+use super::blob_reads::FileReadSpec;
+use super::io::FileSystemIoOperation;
 use super::locks::lock_state_name;
-use super::{FileSystemJobTarget, FileSystemManager, LOCK_OPEN, LOCK_SHARED, STREAM_CHUNK_SIZE};
+use super::{ActiveOperation, FileSystemManager, LOCK_OPEN, LOCK_SHARED, STREAM_CHUNK_SIZE};
 
 pub(super) struct PreparedStream {
     segments: Vec<PreparedStreamSegment>,
@@ -32,7 +32,7 @@ pub(super) struct OpenedStream {
 pub(super) enum OpenedStreamSegment {
     Bytes(Vec<u8>),
     File {
-        file: fs::File,
+        path: PathBuf,
         file_offset: u64,
         length: u64,
     },
@@ -46,7 +46,7 @@ pub(super) struct StreamReadSegment {
 pub(super) enum StreamReadSegmentKind {
     Bytes(Vec<u8>),
     File {
-        file: fs::File,
+        path: PathBuf,
         file_offset: u64,
         length: u64,
     },
@@ -71,87 +71,157 @@ pub(super) struct StreamReadState {
     pub(super) total_length: u64,
     pub(super) entry_locks: Vec<(u64, u64)>,
     pub(super) active: bool,
+    pending_chunk: Option<StreamChunkPlan>,
 }
 
-pub(super) enum StreamReadPart {
+enum StreamChunkPlanPart {
     Bytes(Vec<u8>),
-    File {
-        file: fs::File,
-        start: u64,
-        length: u64,
-    },
+    File,
 }
 
+struct StreamChunkPlan {
+    parts: Vec<StreamChunkPlanPart>,
+}
+
+/// <https://w3c.github.io/FileAPI/#blob-get-stream>
 pub(super) fn open_prepared_stream(
     prepared: PreparedStream,
-) -> Result<OpenedStream, FileSystemError> {
-    let mut segments = Vec::with_capacity(prepared.segments.len());
-    for segment in prepared.segments {
-        match segment {
-            PreparedStreamSegment::Bytes(data) => {
-                segments.push(OpenedStreamSegment::Bytes(data));
-            }
-            PreparedStreamSegment::File(spec) => {
-                let (file, file_offset, length) = open_reference_file(&spec)?;
-                segments.push(OpenedStreamSegment::File {
-                    file,
+    opened_files: Vec<(PathBuf, u64, u64)>,
+) -> OpenedStream {
+    // Step 3: Run the following steps in parallel:
+    let mut opened_files = opened_files.into_iter();
+    let segments = prepared
+        .segments
+        .into_iter()
+        .map(|segment| match segment {
+            PreparedStreamSegment::Bytes(data) => OpenedStreamSegment::Bytes(data),
+            PreparedStreamSegment::File(_) => {
+                let (path, file_offset, length) = opened_files
+                    .next()
+                    .expect("opened stream file count matches the plan");
+                OpenedStreamSegment::File {
+                    path,
                     file_offset,
                     length,
-                });
+                }
             }
-        }
-    }
-    Ok(OpenedStream {
+        })
+        .collect();
+    assert!(
+        opened_files.next().is_none(),
+        "opened stream file count matches the plan"
+    );
+    OpenedStream {
         segments,
         entries: prepared.entries,
-    })
+    }
 }
 
-fn read_stream_parts(parts: Vec<StreamReadPart>) -> Result<Vec<u8>, FileSystemError> {
+fn assemble_stream_chunk(
+    plan: StreamChunkPlan,
+    file_ranges: Vec<Vec<u8>>,
+) -> Result<Vec<u8>, FileSystemError> {
     let mut bytes = Vec::new();
-    for part in parts {
+    let mut file_ranges = file_ranges.into_iter();
+    for part in plan.parts {
         match part {
-            StreamReadPart::Bytes(data) => bytes.extend_from_slice(&data),
-            StreamReadPart::File {
-                mut file,
-                start,
-                length,
-            } => {
-                if length == 0 {
-                    continue;
-                }
-                file.seek(SeekFrom::Start(start)).map_err(|error| {
-                    FileSystemError::new("NotReadableError", &error.to_string())
-                })?;
-                let mut remaining = length;
-                let mut buffer = [0u8; STREAM_CHUNK_SIZE];
-                while remaining > 0 {
-                    let want = remaining.min(STREAM_CHUNK_SIZE as u64) as usize;
-                    let read = file.read(&mut buffer[..want]).map_err(|error| {
-                        FileSystemError::new("NotReadableError", &error.to_string())
-                    })?;
-                    if read == 0 {
-                        return Err(FileSystemError::new(
-                            "NotReadableError",
-                            "the file ended before its streamed range",
-                        ));
-                    }
-                    bytes.extend_from_slice(&buffer[..read]);
-                    remaining -= read as u64;
-                }
+            StreamChunkPlanPart::Bytes(data) => bytes.extend_from_slice(&data),
+            StreamChunkPlanPart::File => {
+                let data = file_ranges
+                    .next()
+                    .expect("stream chunk file range is present");
+                bytes.extend_from_slice(&data);
             }
         }
     }
+    assert!(
+        file_ranges.next().is_none(),
+        "stream chunk file range count matches the plan"
+    );
     Ok(bytes)
 }
 
 impl FileSystemManager {
+    /// <https://w3c.github.io/FileAPI/#blob-get-stream>
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn get_stream(
+        &mut self,
+        storage_key: &str,
+        operation_id: u64,
+        content_process: Uuid,
+        env: EventLoopId,
+        request_storage_key: String,
+        stream_id: FileSystemId,
+        blob: SerializedBlob,
+        reply: FileSystemReplyTarget,
+    ) -> Option<ActiveOperation> {
+        self.trace_start(storage_key, env);
+        let reference_entry = blob.byte_sequence.iter().find_map(|part| match part {
+            SerializedBlobPart::File { snapshot_state, .. } => Some(snapshot_state.entry),
+            SerializedBlobPart::Bytes(_) => None,
+        });
+        // Step 3: Run the following steps in parallel:
+        let prepared = self.prepare_stream(content_process, &request_storage_key, &blob);
+        match prepared {
+            Ok(prepared_stream) => {
+                let file_specs: Vec<FileReadSpec> = prepared_stream
+                    .segments
+                    .iter()
+                    .filter_map(|segment| match segment {
+                        PreparedStreamSegment::Bytes(_) => None,
+                        PreparedStreamSegment::File(spec) => Some(spec.clone()),
+                    })
+                    .collect();
+                self.submit_operation_io(
+                    storage_key,
+                    operation_id,
+                    FileSystemIoOperation::InspectFileRanges { specs: file_specs },
+                );
+                Some(ActiveOperation::GetStream {
+                    env,
+                    content_process,
+                    request_storage_key,
+                    stream_id,
+                    reply,
+                    reference_entry,
+                    prepared: prepared_stream,
+                })
+            }
+            Err(error) => {
+                self.trace_event(storage_key, "GetStreamSteps", vec![env.to_string()]);
+                let lock_state = reference_entry
+                    .and_then(|entry_id| self.entries.get(&entry_id))
+                    .map(|entry| lock_state_name(entry.lock))
+                    .unwrap_or("open");
+                self.trace_event(
+                    storage_key,
+                    "ReadChunk",
+                    vec![
+                        env.to_string(),
+                        stream_id.to_string(),
+                        lock_state.to_owned(),
+                    ],
+                );
+                self.send_task(
+                    &reply,
+                    FileSystemTask::StreamChunk {
+                        stream_id,
+                        result: Err(error),
+                    },
+                );
+                None
+            }
+        }
+    }
+
+    /// <https://w3c.github.io/FileAPI/#blob-get-stream>
     pub(super) fn prepare_stream(
         &self,
         content_process: Uuid,
         storage_key: &str,
         blob: &SerializedBlob,
     ) -> Result<PreparedStream, FileSystemError> {
+        // Step 3: Run the following steps in parallel:
         if !self.storage_key_is_authorized(content_process, storage_key) {
             return Err(FileSystemError::new(
                 "SecurityError",
@@ -197,6 +267,7 @@ impl FileSystemManager {
         })
     }
 
+    /// <https://w3c.github.io/FileAPI/#blob-get-stream>
     pub(super) fn begin_stream_read(
         &mut self,
         content_process: Uuid,
@@ -206,6 +277,7 @@ impl FileSystemManager {
         reply: FileSystemReplyTarget,
         opened: OpenedStream,
     ) -> Result<(), FileSystemError> {
+        // Step 3.1: While not all bytes of blob have been read:
         let mut taken = Vec::new();
         for (entry_id, _) in &opened.entries {
             if !self.file_entry_lock_take(*entry_id, false) {
@@ -228,12 +300,12 @@ impl FileSystemManager {
                     (StreamReadSegmentKind::Bytes(data), length)
                 }
                 OpenedStreamSegment::File {
-                    file,
+                    path,
                     file_offset,
                     length,
                 } => (
                     StreamReadSegmentKind::File {
-                        file,
+                        path,
                         file_offset,
                         length,
                     },
@@ -256,6 +328,7 @@ impl FileSystemManager {
                 total_length,
                 entry_locks: opened.entries,
                 active: true,
+                pending_chunk: None,
             },
         );
         if total_length == 0 {
@@ -288,12 +361,17 @@ impl FileSystemManager {
             })
     }
 
-    fn stream_chunk_parts(state: &StreamReadState) -> Result<Vec<StreamReadPart>, FileSystemError> {
+    /// <https://w3c.github.io/FileAPI/#blob-get-stream>
+    fn stream_chunk_plan(
+        state: &StreamReadState,
+    ) -> Result<(StreamChunkPlan, Vec<FileReadSpec>), FileSystemError> {
+        // Step 3.1.1: Let bytes be the byte sequence that results from reading a chunk from blob, or failure if a chunk cannot be read.
         let chunk_start = state.position;
         let chunk_end = chunk_start
             .saturating_add(STREAM_CHUNK_SIZE as u64)
             .min(state.total_length);
         let mut parts = Vec::new();
+        let mut file_specs = Vec::new();
         for segment in &state.segments {
             let segment_end = segment.start.saturating_add(segment.length());
             if segment_end <= chunk_start || segment.start >= chunk_end {
@@ -310,20 +388,15 @@ impl FileSystemManager {
                 StreamReadSegmentKind::Bytes(data) => {
                     let start = local as usize;
                     let end = start + length as usize;
-                    parts.push(StreamReadPart::Bytes(data[start..end].to_vec()));
+                    parts.push(StreamChunkPlanPart::Bytes(data[start..end].to_vec()));
                 }
                 StreamReadSegmentKind::File {
-                    file, file_offset, ..
+                    path, file_offset, ..
                 } => {
-                    let file = file.try_clone().map_err(|error| {
-                        FileSystemError::new(
-                            "NotReadableError",
-                            &format!("failed to open the streamed file: {error}"),
-                        )
-                    })?;
-                    parts.push(StreamReadPart::File {
-                        file,
-                        start: file_offset + local,
+                    parts.push(StreamChunkPlanPart::File);
+                    file_specs.push(FileReadSpec {
+                        path: path.clone(),
+                        offset: file_offset + local,
                         length,
                     });
                 }
@@ -335,33 +408,44 @@ impl FileSystemManager {
                 "the streamed byte sequence is inconsistent",
             ));
         }
-        Ok(parts)
+        Ok((StreamChunkPlan { parts }, file_specs))
     }
 
+    /// <https://w3c.github.io/FileAPI/#blob-get-stream>
     fn schedule_stream_chunk(&mut self, stream_id: FileSystemId) {
+        // Step 3.1: While not all bytes of blob have been read:
         let Some(state) = self.reads.get(&stream_id) else {
             return;
         };
         if !state.active {
             return;
         }
-        let parts = Self::stream_chunk_parts(state);
-        match parts {
-            Ok(parts) if !parts.is_empty() => {
-                self.submit_io(FileSystemJobTarget::StreamChunk { stream_id }, move || {
-                    read_stream_parts(parts)
-                });
+        let planned = Self::stream_chunk_plan(state);
+        match planned {
+            Ok((plan, file_specs)) => {
+                if let Some(state) = self.reads.get_mut(&stream_id) {
+                    state.pending_chunk = Some(plan);
+                }
+                if file_specs.is_empty() {
+                    self.complete_stream_chunk(stream_id, Ok(Vec::new()));
+                } else {
+                    self.submit_stream_io(
+                        stream_id,
+                        FileSystemIoOperation::ReadExactFileRanges { specs: file_specs },
+                    );
+                }
             }
-            Ok(_) => self.close_stream_read(stream_id),
             Err(error) => self.fail_stream_read(stream_id, error),
         }
     }
 
+    /// <https://w3c.github.io/FileAPI/#blob-get-stream>
     pub(super) fn complete_stream_chunk(
         &mut self,
         stream_id: FileSystemId,
-        result: Result<Vec<u8>, FileSystemError>,
+        result: Result<Vec<Vec<u8>>, FileSystemError>,
     ) {
+        // Step 3.1.2: Queue a global task on the file reading task source given blob’s relevant global object to perform the following steps:
         let Some(state) = self.reads.get(&stream_id) else {
             return;
         };
@@ -376,7 +460,19 @@ impl FileSystemManager {
             self.fail_stream_read(stream_id, error);
             return;
         }
-        let bytes = result.expect("stream chunk result is ok");
+        let file_ranges = result.expect("stream chunk result is ok");
+        let plan = self
+            .reads
+            .get_mut(&stream_id)
+            .and_then(|state| state.pending_chunk.take())
+            .expect("stream chunk plan exists");
+        let bytes = match assemble_stream_chunk(plan, file_ranges) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.fail_stream_read(stream_id, error);
+                return;
+            }
+        };
         if bytes.is_empty() {
             self.fail_stream_read(
                 stream_id,
@@ -431,7 +527,9 @@ impl FileSystemManager {
         }
     }
 
+    /// <https://w3c.github.io/FileAPI/#blob-get-stream>
     fn close_stream_read(&mut self, stream_id: FileSystemId) {
+        // Step 3.1: While not all bytes of blob have been read:
         let Some(state) = self.reads.get(&stream_id) else {
             return;
         };
@@ -455,7 +553,9 @@ impl FileSystemManager {
         self.send_task(&state.reply, FileSystemTask::StreamClose { stream_id });
     }
 
+    /// <https://w3c.github.io/FileAPI/#blob-get-stream>
     fn fail_stream_read(&mut self, stream_id: FileSystemId, error: FileSystemError) {
+        // Step 3.1.2.1: If bytes is failure, then error stream with a failure reason and abort these steps.
         let Some(state) = self.reads.get(&stream_id) else {
             return;
         };
@@ -485,6 +585,7 @@ impl FileSystemManager {
         );
     }
 
+    /// Cancels an active blob read when the readable stream is canceled.
     pub(super) fn cancel_stream(
         &mut self,
         content_process: Uuid,

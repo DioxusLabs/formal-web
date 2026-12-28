@@ -1,10 +1,9 @@
 //! <https://fs.spec.whatwg.org/>
 
-use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::{ErrorKind, Seek, SeekFrom, Write};
-use std::panic::{AssertUnwindSafe, Location, catch_unwind};
+use std::io::ErrorKind;
+use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,7 +16,7 @@ use ipc_messages::content::{Command, EventLoopId, FetchResponse};
 use ipc_messages::filesystem::{
     FileReference, FileSystemError, FileSystemHandleKind, FileSystemId, FileSystemReplyTarget,
     FileSystemRequest, FileSystemSyncReply, FileSystemTask, FileSystemTaskValue, Locator,
-    SerializedBlob, SerializedBlobPart, SignedLocator,
+    SerializedBlob, SignedLocator,
 };
 use ipc_messages::safe_passing_of_structured_data::SerializedRecord;
 use sha2::{Digest, Sha256};
@@ -25,25 +24,33 @@ use uuid::Uuid;
 use verification::TLATracer;
 
 use crate::backend::FetchReplySender;
-use crate::thread_pool::{ThreadPool, ThreadPoolJob};
+use crate::thread_pool::ThreadPool;
 
 mod blob_reads;
+mod handles;
+mod io;
 mod locks;
 mod persistence;
 mod streams;
 mod sync_access;
 mod writables;
 
-use blob_reads::{copy_record_files, format_file_system_error, read_blob_segments};
+use blob_reads::{
+    BlobReadPlan, CopyRecordPlan, assemble_blob_read, assemble_copy_record,
+    format_file_system_error,
+};
+use io::{
+    FileSystemCompletion, FileSystemIoOperation, FileSystemIoOutput, FileSystemJob,
+    FileSystemJobTarget,
+};
 use locks::lock_state_name;
 use persistence::{
-    LoadedStorageKey, PersistedEntry, clear_swap_directory, load_or_create_signing_key,
-    load_storage_key_on_disk, now_ms, random_bytes, storage_key_directory,
-    write_next_entry_id_at_least, write_storage_table,
+    PersistedEntry, clear_swap_directory, load_or_create_signing_key, now_ms, random_bytes,
+    storage_key_directory, write_next_entry_id_at_least, write_storage_table,
 };
-use streams::{OpenedStream, StreamReadState, open_prepared_stream};
-use sync_access::{AccessState, read_access_file};
-use writables::{WritableState, remove_swap_file};
+use streams::{PreparedStream, StreamReadState, open_prepared_stream};
+use sync_access::AccessState;
+use writables::WritableState;
 
 const LOCK_OPEN: u8 = 0;
 const LOCK_SHARED: u8 = 1;
@@ -108,34 +115,6 @@ struct CopyRecordRequest {
     copy_id: u64,
     record: SerializedRecord,
     reply: Sender<CopyCompletion>,
-}
-
-type FileSystemIoResult = Result<Box<dyn Any + Send>, FileSystemError>;
-type FileSystemIo = Box<dyn FnOnce() -> FileSystemIoResult + Send>;
-
-fn boxed_io<T: Send + 'static>(result: Result<T, FileSystemError>) -> FileSystemIoResult {
-    result.map(|value| Box::new(value) as Box<dyn Any + Send>)
-}
-
-fn take_io_value<T: Send + 'static>(
-    result: FileSystemIoResult,
-    label: &str,
-) -> Result<T, FileSystemError> {
-    result.map(|value| {
-        *value
-            .downcast::<T>()
-            .unwrap_or_else(|_| panic!("{label} file system worker returned the wrong type"))
-    })
-}
-
-enum FileSystemJobTarget {
-    Operation {
-        storage_key: String,
-        operation_id: u64,
-    },
-    StreamChunk {
-        stream_id: FileSystemId,
-    },
 }
 
 enum FileSystemOperation {
@@ -204,6 +183,7 @@ enum ActiveOperation {
         reply: FileSystemReplyTarget,
         call: FileSystemId,
         kind: WriteChunkKind,
+        preparation_error: Option<FileSystemError>,
     },
     CloseWritable {
         env: EventLoopId,
@@ -250,6 +230,7 @@ enum ActiveOperation {
     },
     ReadBlobSync {
         reply: ipc::IpcSender<Result<SharedBytes, FileSystemError>>,
+        plan: BlobReadPlan,
     },
     GetStream {
         env: EventLoopId,
@@ -258,17 +239,20 @@ enum ActiveOperation {
         stream_id: FileSystemId,
         reply: FileSystemReplyTarget,
         reference_entry: Option<u64>,
+        prepared: PreparedStream,
     },
     BlobFetch {
         request_id: Uuid,
         reply: FetchReplySender,
         final_url: String,
         content_type: String,
+        plan: BlobReadPlan,
     },
     CopyRecord {
         copy_id: u64,
         reply: Sender<CopyCompletion>,
         content_process: Uuid,
+        plan: CopyRecordPlan,
     },
     ReleaseEnvironment {
         content_process: Uuid,
@@ -277,40 +261,6 @@ enum ActiveOperation {
     ReleaseContentProcess {
         content_process: Uuid,
     },
-}
-
-struct FileSystemJob {
-    target: FileSystemJobTarget,
-    run: FileSystemIo,
-}
-
-struct FileSystemCompletion {
-    target: FileSystemJobTarget,
-    result: FileSystemIoResult,
-}
-
-impl ThreadPoolJob for FileSystemJob {
-    type Completion = FileSystemCompletion;
-
-    fn execute(self) -> FileSystemCompletion {
-        let FileSystemJob { target, run } = self;
-        let result = match catch_unwind(AssertUnwindSafe(run)) {
-            Ok(result) => result,
-            Err(payload) => {
-                let message = payload
-                    .downcast_ref::<&str>()
-                    .map(|message| (*message).to_owned())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| String::from("unknown panic"));
-                log::error!("file system worker job panicked: {message}");
-                Err(FileSystemError::new(
-                    "UnknownError",
-                    "the file system worker panicked",
-                ))
-            }
-        };
-        FileSystemCompletion { target, result }
-    }
 }
 
 struct QueuedOperation {
@@ -341,7 +291,6 @@ enum ChildPreparation {
     },
 }
 
-type CloseWritablePreparation = (WritableState, PathBuf, u64, i64, Vec<u8>, PathBuf);
 type RemoveEntryPreparation = (Vec<Entry>, Vec<PathBuf>, PathBuf, String, Vec<u8>);
 pub(crate) enum ManagerCommand {
     Request {
@@ -546,15 +495,39 @@ fn run_manager(root: PathBuf, receiver: Receiver<ManagerCommand>) {
                             manager
                                 .blocked_requests
                                 .push(PendingFileRequest { request, sequence });
+                            verification::tla_log!(
+                                manager.tracer,
+                                -> "FileSystemBarrier",
+                                "RequestBlocked",
+                                sequence,
+                            );
                         } else {
                             manager.enqueue_request(request);
+                            verification::tla_log!(
+                                manager.tracer,
+                                -> "FileSystemBarrier",
+                                "RequestEnqueued",
+                                sequence,
+                            );
                         }
                     }
                     Ok(ManagerCommand::Barrier(sequence)) => {
                         manager.pending_barriers.insert(sequence);
+                        verification::tla_log!(
+                            manager.tracer,
+                            -> "FileSystemBarrier",
+                            "BarrierBegin",
+                            sequence,
+                        );
                     }
                     Ok(ManagerCommand::ReleaseBarrier(sequence)) => {
                         manager.pending_barriers.remove(&sequence);
+                        verification::tla_log!(
+                            manager.tracer,
+                            -> "FileSystemBarrier",
+                            "BarrierReleased",
+                            sequence,
+                        );
                         manager.process_unblocked_requests();
                     }
                     Ok(ManagerCommand::RegisterContentProcess(content_process)) => {
@@ -583,6 +556,12 @@ fn run_manager(root: PathBuf, receiver: Receiver<ManagerCommand>) {
                             }),
                         );
                         manager.pending_barriers.remove(&sequence);
+                        verification::tla_log!(
+                            manager.tracer,
+                            -> "FileSystemBarrier",
+                            "CopyRecordEnqueued",
+                            sequence,
+                        );
                         manager.process_unblocked_requests();
                     }
                     Ok(ManagerCommand::ReadBlobForFetch { request }) => {
@@ -794,6 +773,18 @@ struct FileSystemManager {
     tracer: TLATracer,
 }
 
+fn take_io_output<T>(
+    result: Result<FileSystemIoOutput, FileSystemError>,
+    label: &str,
+    extract: impl FnOnce(FileSystemIoOutput) -> Option<T>,
+) -> Result<T, FileSystemError> {
+    match result {
+        Ok(output) => Ok(extract(output)
+            .unwrap_or_else(|| panic!("{label} file system worker returned the wrong output"))),
+        Err(error) => Err(error),
+    }
+}
+
 impl FileSystemManager {
     fn new(
         root: PathBuf,
@@ -867,7 +858,14 @@ impl FileSystemManager {
                 return;
             };
             let pending = self.blocked_requests.remove(position);
+            let sequence = pending.sequence;
             self.enqueue_request(pending.request);
+            verification::tla_log!(
+                self.tracer,
+                -> "FileSystemBarrier",
+                "BlockedRequestEnqueued",
+                sequence,
+            );
         }
     }
 
@@ -883,31 +881,6 @@ impl FileSystemManager {
             operation: Some(operation),
         });
         self.dispatch_next(&storage_key);
-    }
-
-    fn submit_io<F, T>(&self, target: FileSystemJobTarget, run: F)
-    where
-        F: FnOnce() -> Result<T, FileSystemError> + Send + 'static,
-        T: Send + 'static,
-    {
-        self.pool.submit(FileSystemJob {
-            target,
-            run: Box::new(move || boxed_io(run())),
-        });
-    }
-
-    fn submit_operation_io<F, T>(&mut self, storage_key: &str, operation_id: u64, run: F)
-    where
-        F: FnOnce() -> Result<T, FileSystemError> + Send + 'static,
-        T: Send + 'static,
-    {
-        self.submit_io(
-            FileSystemJobTarget::Operation {
-                storage_key: storage_key.to_owned(),
-                operation_id,
-            },
-            run,
-        );
     }
 
     fn dispatch_next(&mut self, storage_key: &str) {
@@ -976,7 +949,11 @@ impl FileSystemManager {
         match target {
             FileSystemJobTarget::StreamChunk { stream_id } => {
                 self.begin_touched();
-                let result = take_io_value::<Vec<u8>>(result, "stream chunk");
+                let result = match result {
+                    Ok(FileSystemIoOutput::FileRanges(ranges)) => Ok(ranges),
+                    Ok(_) => panic!("stream chunk file system worker returned the wrong output"),
+                    Err(error) => Err(error),
+                };
                 self.complete_stream_chunk(stream_id, result);
                 self.assert_invariants();
             }
@@ -1438,9 +1415,16 @@ impl FileSystemManager {
                 let root = self.root.clone();
                 let next_entry_id = Arc::clone(&self.next_entry_id);
                 let next_entry_id_lock = Arc::clone(&self.next_entry_id_lock);
-                self.submit_operation_io(storage_key, operation_id, move || {
-                    load_storage_key_on_disk(&root, &key, &next_entry_id, &next_entry_id_lock)
-                });
+                self.submit_operation_io(
+                    storage_key,
+                    operation_id,
+                    FileSystemIoOperation::LoadStorageKey {
+                        root,
+                        storage_key: key,
+                        next_entry_id,
+                        next_entry_id_lock,
+                    },
+                );
                 Some(ActiveOperation::LoadStorageKey)
             }
             FileSystemOperation::Request(request) => {
@@ -1477,12 +1461,11 @@ impl FileSystemManager {
                     self.trace_event(&key, "ReleaseEnvironment", vec![env.to_string()]);
                     return None;
                 }
-                self.submit_operation_io(storage_key, operation_id, move || {
-                    for path in &swap_paths {
-                        remove_swap_file(path);
-                    }
-                    Ok(())
-                });
+                self.submit_operation_io(
+                    storage_key,
+                    operation_id,
+                    FileSystemIoOperation::RemoveSwapFiles { paths: swap_paths },
+                );
                 Some(ActiveOperation::ReleaseEnvironment {
                     content_process,
                     env,
@@ -1510,12 +1493,11 @@ impl FileSystemManager {
                     self.release_content_process_for_storage_key(content_process, &key);
                     return None;
                 }
-                self.submit_operation_io(storage_key, operation_id, move || {
-                    for path in &swap_paths {
-                        remove_swap_file(path);
-                    }
-                    Ok(())
-                });
+                self.submit_operation_io(
+                    storage_key,
+                    operation_id,
+                    FileSystemIoOperation::RemoveSwapFiles { paths: swap_paths },
+                );
                 Some(ActiveOperation::ReleaseContentProcess { content_process })
             }
         }
@@ -1535,30 +1517,7 @@ impl FileSystemManager {
                 content_process,
                 env,
                 storage_key: request_storage_key,
-            } => {
-                self.trace_start(&key, env);
-                let result =
-                    if !self.storage_key_is_authorized(content_process, &request_storage_key) {
-                        Err(FileSystemError::new(
-                            "SecurityError",
-                            "the storage key is not authorized",
-                        ))
-                    } else {
-                        self.require_storage_key(&request_storage_key)
-                            .and_then(|()| {
-                                let root = self.root_string(&request_storage_key);
-                                self.sign_locator(Locator {
-                                    kind: FileSystemHandleKind::Directory,
-                                    root,
-                                    path: vec![String::new()],
-                                })
-                                .map(FileSystemTaskValue::Handle)
-                            })
-                    };
-                self.trace_event(&key, "GetDirectorySteps", vec![env.to_string()]);
-                self.settle(&reply, call, result);
-                None
-            }
+            } => self.get_directory(&key, content_process, env, request_storage_key, reply, call),
             FileSystemRequest::GetFileHandle {
                 reply,
                 call,
@@ -1568,68 +1527,18 @@ impl FileSystemManager {
                 locator,
                 name,
                 create,
-            } => {
-                self.trace_start(&key, env);
-                let prepared = self.prepare_child_entry(
-                    content_process,
-                    &request_storage_key,
-                    &locator,
-                    &name,
-                    create,
-                    FileSystemHandleKind::File,
-                );
-                match prepared {
-                    Ok(ChildPreparation::Existing { locator }) => {
-                        self.trace_event(
-                            &key,
-                            "GetFileHandleSteps",
-                            vec![env.to_string(), String::from("0")],
-                        );
-                        self.settle(&reply, call, Ok(FileSystemTaskValue::Handle(locator)));
-                        None
-                    }
-                    Ok(ChildPreparation::Create {
-                        locator,
-                        entry,
-                        root,
-                        files_directory,
-                        disk_path,
-                        table_bytes,
-                        next_entry_id,
-                        next_entry_id_lock,
-                    }) => {
-                        let entry_storage_key = entry.storage_key.clone();
-                        self.submit_operation_io(storage_key, operation_id, move || {
-                            create_child_on_disk(
-                                &root,
-                                &entry_storage_key,
-                                next_entry_id,
-                                &next_entry_id_lock,
-                                &files_directory,
-                                disk_path.as_deref(),
-                                &table_bytes,
-                            )
-                        });
-                        Some(ActiveOperation::CreateChild {
-                            env,
-                            trace_event: Some("GetFileHandleSteps"),
-                            reply,
-                            call,
-                            locator,
-                            entry,
-                        })
-                    }
-                    Err(error) => {
-                        self.trace_event(
-                            &key,
-                            "GetFileHandleSteps",
-                            vec![env.to_string(), String::from("0")],
-                        );
-                        self.settle(&reply, call, Err(error));
-                        None
-                    }
-                }
-            }
+            } => self.get_file_handle(
+                &key,
+                operation_id,
+                content_process,
+                env,
+                request_storage_key,
+                locator,
+                name,
+                create,
+                reply,
+                call,
+            ),
             FileSystemRequest::GetDirectoryHandle {
                 reply,
                 call,
@@ -1639,57 +1548,18 @@ impl FileSystemManager {
                 locator,
                 name,
                 create,
-            } => {
-                let prepared = self.prepare_child_entry(
-                    content_process,
-                    &request_storage_key,
-                    &locator,
-                    &name,
-                    create,
-                    FileSystemHandleKind::Directory,
-                );
-                match prepared {
-                    Ok(ChildPreparation::Existing { locator }) => {
-                        self.settle(&reply, call, Ok(FileSystemTaskValue::Handle(locator)));
-                        None
-                    }
-                    Ok(ChildPreparation::Create {
-                        locator,
-                        entry,
-                        root,
-                        files_directory,
-                        disk_path,
-                        table_bytes,
-                        next_entry_id,
-                        next_entry_id_lock,
-                    }) => {
-                        let entry_storage_key = entry.storage_key.clone();
-                        self.submit_operation_io(storage_key, operation_id, move || {
-                            create_child_on_disk(
-                                &root,
-                                &entry_storage_key,
-                                next_entry_id,
-                                &next_entry_id_lock,
-                                &files_directory,
-                                disk_path.as_deref(),
-                                &table_bytes,
-                            )
-                        });
-                        Some(ActiveOperation::CreateChild {
-                            env,
-                            trace_event: None,
-                            reply,
-                            call,
-                            locator,
-                            entry,
-                        })
-                    }
-                    Err(error) => {
-                        self.settle(&reply, call, Err(error));
-                        None
-                    }
-                }
-            }
+            } => self.get_directory_handle(
+                &key,
+                operation_id,
+                content_process,
+                env,
+                request_storage_key,
+                locator,
+                name,
+                create,
+                reply,
+                call,
+            ),
             FileSystemRequest::RemoveEntry {
                 reply,
                 call,
@@ -1699,41 +1569,18 @@ impl FileSystemManager {
                 locator,
                 name,
                 recursive,
-            } => {
-                self.trace_start(&key, env);
-                let prepared = self.prepare_remove_entry(
-                    content_process,
-                    &request_storage_key,
-                    &locator,
-                    &name,
-                    recursive,
-                );
-                match prepared {
-                    Ok((entries, paths, root, storage_key_inner, table_bytes)) => {
-                        self.submit_operation_io(storage_key, operation_id, move || {
-                            write_storage_table(&root, &storage_key_inner, &table_bytes)?;
-                            if let Err(error) = remove_entry_files(&paths) {
-                                log::error!(
-                                    "failed to remove file system entry files: {}",
-                                    error.message
-                                );
-                            }
-                            Ok(())
-                        });
-                        Some(ActiveOperation::RemoveEntry {
-                            env,
-                            reply,
-                            call,
-                            entries,
-                        })
-                    }
-                    Err(error) => {
-                        self.trace_event(&key, "RemoveEntrySteps", vec![env.to_string()]);
-                        self.settle(&reply, call, Err(error));
-                        None
-                    }
-                }
-            }
+            } => self.remove_entry(
+                &key,
+                operation_id,
+                content_process,
+                env,
+                request_storage_key,
+                locator,
+                name,
+                recursive,
+                reply,
+                call,
+            ),
             FileSystemRequest::ResolveEntry {
                 reply,
                 call,
@@ -1790,42 +1637,16 @@ impl FileSystemManager {
                 env,
                 storage_key: request_storage_key,
                 locator,
-            } => {
-                self.trace_start(&key, env);
-                let prepared = (|| -> Result<(Entry, PathBuf), FileSystemError> {
-                    let entry_id =
-                        self.read_locator_checked(content_process, &request_storage_key, &locator)?;
-                    let entry = self.entries.get(&entry_id).cloned().ok_or_else(|| {
-                        FileSystemError::new("NotFoundError", "the file does not exist")
-                    })?;
-                    if entry.kind != FileSystemHandleKind::File {
-                        return Err(FileSystemError::new("TypeMismatchError", "not a file"));
-                    }
-                    let disk = self.entry_data_path(&entry);
-                    Ok((entry, disk))
-                })();
-                match prepared {
-                    Ok((entry, disk)) => {
-                        self.submit_operation_io(storage_key, operation_id, move || {
-                            let metadata = fs::metadata(&disk).map_err(|error| {
-                                FileSystemError::new("NotFoundError", &error.to_string())
-                            })?;
-                            Ok(metadata.len())
-                        });
-                        Some(ActiveOperation::GetFile {
-                            env,
-                            reply,
-                            call,
-                            entry: Box::new(entry),
-                        })
-                    }
-                    Err(error) => {
-                        self.trace_event(&key, "GetFileSteps", vec![env.to_string()]);
-                        self.settle(&reply, call, Err(error));
-                        None
-                    }
-                }
-            }
+            } => self.get_file(
+                &key,
+                operation_id,
+                content_process,
+                env,
+                request_storage_key,
+                locator,
+                reply,
+                call,
+            ),
             FileSystemRequest::CreateWritable {
                 reply,
                 call,
@@ -1834,56 +1655,17 @@ impl FileSystemManager {
                 storage_key: request_storage_key,
                 locator,
                 keep_existing_data,
-            } => {
-                self.trace_start(&key, env);
-                let prepared =
-                    self.prepare_create_writable(content_process, &request_storage_key, &locator);
-                match prepared {
-                    Ok((entry_id, entry_path, swap_directory, swap_path)) => {
-                        let swap_path_job = swap_path.clone();
-                        self.submit_operation_io(storage_key, operation_id, move || {
-                            let create_result = (|| -> Result<(), FileSystemError> {
-                                fs::create_dir_all(&swap_directory).map_err(|error| {
-                                    FileSystemError::new("UnknownError", &error.to_string())
-                                })?;
-                                if keep_existing_data {
-                                    fs::copy(&entry_path, &swap_path_job).map(|_| ()).map_err(
-                                        |error| {
-                                            FileSystemError::new("UnknownError", &error.to_string())
-                                        },
-                                    )
-                                } else {
-                                    fs::write(&swap_path_job, b"").map_err(|error| {
-                                        FileSystemError::new("UnknownError", &error.to_string())
-                                    })
-                                }
-                            })();
-                            if create_result.is_err() {
-                                remove_swap_file(&swap_path_job);
-                            }
-                            create_result
-                        });
-                        Some(ActiveOperation::CreateWritable {
-                            env,
-                            content_process,
-                            request_storage_key,
-                            reply,
-                            call,
-                            entry_id,
-                            swap_path,
-                        })
-                    }
-                    Err(error) => {
-                        self.trace_event(
-                            &key,
-                            "CreateWritableSteps",
-                            vec![env.to_string(), String::from("0")],
-                        );
-                        self.settle(&reply, call, Err(error));
-                        None
-                    }
-                }
-            }
+            } => self.create_writable(
+                &key,
+                operation_id,
+                content_process,
+                env,
+                request_storage_key,
+                locator,
+                keep_existing_data,
+                reply,
+                call,
+            ),
             FileSystemRequest::WriteChunk {
                 reply,
                 call,
@@ -1913,126 +1695,21 @@ impl FileSystemManager {
                 env,
                 storage_key: request_storage_key,
                 stream_id,
-            } => {
-                self.trace_start(&key, env);
-                let prepared = (|| -> Result<CloseWritablePreparation, FileSystemError> {
-                    let state =
-                        self.writable_owned(content_process, env, &request_storage_key, stream_id)?;
-                    let entry = self.entries.get(&state.entry).cloned().ok_or_else(|| {
-                        FileSystemError::new("NotReadableError", "the file is gone")
-                    })?;
-                    assert!(
-                        entry.present,
-                        "LockedEntriesArePresent: close writes absent entry {}",
-                        state.entry
-                    );
-                    assert!(
-                        entry.lock != LOCK_OPEN,
-                        "ContentsChangeUnderALock: close writes entry {} without a lock",
-                        state.entry
-                    );
-                    let new_version = entry.version + 1;
-                    let new_last_modified = now_ms();
-                    let disk_path = self.entry_data_path(&entry);
-                    let mut persisted = self.persisted_entries_for(&request_storage_key);
-                    if let Some(persisted_entry) =
-                        persisted.iter_mut().find(|item| item.id == entry.id)
-                    {
-                        persisted_entry.version = new_version;
-                        persisted_entry.last_modified_ms = new_last_modified;
-                    }
-                    let table_bytes =
-                        self.serialize_persisted_table(&request_storage_key, persisted)?;
-                    Ok((
-                        state,
-                        disk_path,
-                        new_version,
-                        new_last_modified,
-                        table_bytes,
-                        self.root.clone(),
-                    ))
-                })();
-                match prepared {
-                    Ok((state, disk_path, new_version, new_last_modified, table_bytes, root)) => {
-                        let swap_path = state.swap_path.clone();
-                        let storage_key_inner = state.storage_key.clone();
-                        let entry_id = state.entry;
-                        let swap_path_job = swap_path.clone();
-                        self.submit_operation_io(
-                            storage_key,
-                            operation_id,
-                            move || -> Result<(), FileSystemError> {
-                                let close_result = (|| -> Result<(), FileSystemError> {
-                                    let swap = fs::OpenOptions::new()
-                                        .read(true)
-                                        .write(true)
-                                        .open(&swap_path_job)
-                                        .map_err(|error| {
-                                            FileSystemError::new("UnknownError", &error.to_string())
-                                        })?;
-                                    swap.sync_all().map_err(|error| {
-                                        FileSystemError::new("UnknownError", &error.to_string())
-                                    })?;
-                                    fs::rename(&swap_path_job, &disk_path).map_err(|error| {
-                                        FileSystemError::new("UnknownError", &error.to_string())
-                                    })?;
-                                    write_storage_table(&root, &storage_key_inner, &table_bytes)?;
-                                    Ok(())
-                                })();
-                                if close_result.is_err() {
-                                    remove_swap_file(&swap_path_job);
-                                }
-                                close_result
-                            },
-                        );
-                        Some(ActiveOperation::CloseWritable {
-                            env,
-                            stream_id,
-                            reply,
-                            call,
-                            entry_id,
-                            new_version,
-                            new_last_modified,
-                        })
-                    }
-                    Err(error) => {
-                        self.trace_event(
-                            &key,
-                            "CloseAlgorithmSteps",
-                            vec![env.to_string(), String::from("true")],
-                        );
-                        self.settle(&reply, call, Err(error));
-                        None
-                    }
-                }
-            }
+            } => self.close_writable(
+                &key,
+                operation_id,
+                content_process,
+                env,
+                request_storage_key,
+                stream_id,
+                reply,
+                call,
+            ),
             FileSystemRequest::AbortWritable {
                 content_process,
                 env,
                 stream_id,
-            } => {
-                self.trace_start(&key, env);
-                let swap_path = self
-                    .writables
-                    .get(&stream_id)
-                    .filter(|state| {
-                        state.open && state.content_process == content_process && state.env == env
-                    })
-                    .map(|state| state.swap_path.clone());
-                match swap_path {
-                    Some(path) => {
-                        self.submit_operation_io(storage_key, operation_id, move || {
-                            remove_swap_file(&path);
-                            Ok(())
-                        });
-                        Some(ActiveOperation::AbortWritable { env, stream_id })
-                    }
-                    None => {
-                        self.trace_event(&key, "AbortAlgorithmSteps", vec![env.to_string()]);
-                        None
-                    }
-                }
-            }
+            } => self.abort_writable(&key, operation_id, content_process, env, stream_id),
             FileSystemRequest::CreateSyncAccessHandle {
                 reply,
                 call,
@@ -2068,29 +1745,16 @@ impl FileSystemManager {
                 access_id,
                 size,
                 at,
-            } => {
-                self.trace_start(&key, env);
-                let prepared = self.prepare_sync_read(content_process, env, access_id, size, at);
-                match prepared {
-                    Ok((path, cursor, size, at)) => {
-                        self.submit_operation_io(storage_key, operation_id, move || {
-                            read_access_file(&path, cursor, size, at)
-                        });
-                        Some(ActiveOperation::SyncAccessRead {
-                            env,
-                            reply,
-                            access_id,
-                        })
-                    }
-                    Err(error) => {
-                        self.trace_event(&key, "ReadSteps", vec![env.to_string()]);
-                        if let Err(send_error) = reply.send(FileSystemSyncReply::Read(Err(error))) {
-                            log::error!("failed to send file system sync reply: {send_error}");
-                        }
-                        None
-                    }
-                }
-            }
+            } => self.sync_access_read(
+                &key,
+                operation_id,
+                content_process,
+                env,
+                access_id,
+                size,
+                at,
+                reply,
+            ),
             FileSystemRequest::SyncAccessWrite {
                 reply,
                 content_process,
@@ -2098,259 +1762,69 @@ impl FileSystemManager {
                 access_id,
                 data,
                 at,
-            } => {
-                self.trace_start(&key, env);
-                let data = data.into_vec();
-                let data_len = data.len();
-                let prepared = self.prepare_sync_write(content_process, env, access_id, &data, at);
-                match prepared {
-                    Ok((path, write_position, cursor, new_version, new_last_modified)) => {
-                        self.submit_operation_io(
-                            storage_key,
-                            operation_id,
-                            move || -> Result<(u64, u64, i64), FileSystemError> {
-                                let mut file = fs::OpenOptions::new()
-                                    .read(true)
-                                    .write(true)
-                                    .create(true)
-                                    .truncate(false)
-                                    .open(&path)
-                                    .map_err(|error| {
-                                        FileSystemError::new("UnknownError", &error.to_string())
-                                    })?;
-                                let old_size = file
-                                    .metadata()
-                                    .map_err(|error| {
-                                        FileSystemError::new("UnknownError", &error.to_string())
-                                    })?
-                                    .len();
-                                if write_position > old_size {
-                                    file.set_len(write_position).map_err(|error| {
-                                        FileSystemError::new("UnknownError", &error.to_string())
-                                    })?;
-                                }
-                                file.seek(SeekFrom::Start(write_position))
-                                    .map_err(|error| {
-                                        FileSystemError::new("UnknownError", &error.to_string())
-                                    })?;
-                                file.write_all(&data).map_err(|error| {
-                                    FileSystemError::new("UnknownError", &error.to_string())
-                                })?;
-                                file.set_len(old_size.max(write_position + data_len as u64))
-                                    .map_err(|error| {
-                                        FileSystemError::new("UnknownError", &error.to_string())
-                                    })?;
-                                Ok((cursor, new_version, new_last_modified))
-                            },
-                        );
-                        Some(ActiveOperation::SyncAccessWrite {
-                            env,
-                            reply,
-                            access_id,
-                            data_len,
-                            at,
-                        })
-                    }
-                    Err(error) => {
-                        self.trace_event(&key, "WriteSteps", vec![env.to_string()]);
-                        if let Err(send_error) =
-                            reply.send(FileSystemSyncReply::Written(Err(error)))
-                        {
-                            log::error!("failed to send file system sync reply: {send_error}");
-                        }
-                        None
-                    }
-                }
-            }
+            } => self.sync_access_write(
+                &key,
+                operation_id,
+                content_process,
+                env,
+                access_id,
+                data,
+                at,
+                reply,
+            ),
             FileSystemRequest::SyncAccessTruncate {
                 reply,
                 content_process,
                 env,
                 access_id,
                 new_size,
-            } => {
-                let prepared =
-                    self.prepare_sync_truncate(content_process, env, access_id, new_size);
-                match prepared {
-                    Ok((path, new_version, new_last_modified)) => {
-                        self.submit_operation_io(
-                            storage_key,
-                            operation_id,
-                            move || -> Result<(u64, i64), FileSystemError> {
-                                let file = fs::OpenOptions::new()
-                                    .read(true)
-                                    .write(true)
-                                    .create(true)
-                                    .truncate(false)
-                                    .open(&path)
-                                    .map_err(|error| {
-                                        FileSystemError::new("UnknownError", &error.to_string())
-                                    })?;
-                                file.set_len(new_size).map_err(|error| {
-                                    FileSystemError::new("UnknownError", &error.to_string())
-                                })?;
-                                Ok((new_version, new_last_modified))
-                            },
-                        );
-                        Some(ActiveOperation::SyncAccessTruncate {
-                            reply,
-                            access_id,
-                            new_size,
-                        })
-                    }
-                    Err(error) => {
-                        if let Err(send_error) =
-                            reply.send(FileSystemSyncReply::Truncated(Err(error)))
-                        {
-                            log::error!("failed to send file system sync reply: {send_error}");
-                        }
-                        None
-                    }
-                }
-            }
+            } => self.sync_access_truncate(
+                &key,
+                operation_id,
+                content_process,
+                env,
+                access_id,
+                new_size,
+                reply,
+            ),
             FileSystemRequest::SyncAccessGetSize {
                 reply,
                 content_process,
                 env,
                 access_id,
-            } => {
-                let prepared = self.prepare_access_entry_path(content_process, env, access_id);
-                match prepared {
-                    Ok(path) => {
-                        self.submit_operation_io(storage_key, operation_id, move || {
-                            fs::metadata(&path)
-                                .map(|metadata| metadata.len())
-                                .map_err(|error| {
-                                    FileSystemError::new("NotReadableError", &error.to_string())
-                                })
-                        });
-                        Some(ActiveOperation::SyncAccessGetSize { reply })
-                    }
-                    Err(error) => {
-                        if let Err(send_error) = reply.send(FileSystemSyncReply::Size(Err(error))) {
-                            log::error!("failed to send file system sync reply: {send_error}");
-                        }
-                        None
-                    }
-                }
-            }
+            } => self.sync_access_get_size(
+                &key,
+                operation_id,
+                content_process,
+                env,
+                access_id,
+                reply,
+            ),
             FileSystemRequest::SyncAccessFlush {
                 reply,
                 content_process,
                 env,
                 access_id,
-            } => {
-                let prepared = self.prepare_sync_flush(content_process, env, access_id);
-                match prepared {
-                    Ok((path, root, storage_key_inner, table_bytes)) => {
-                        self.submit_operation_io(storage_key, operation_id, move || {
-                            let file = fs::OpenOptions::new()
-                                .read(true)
-                                .write(true)
-                                .open(&path)
-                                .map_err(|error| {
-                                    FileSystemError::new("UnknownError", &error.to_string())
-                                })?;
-                            file.sync_all().map_err(|error| {
-                                FileSystemError::new("UnknownError", &error.to_string())
-                            })?;
-                            write_storage_table(&root, &storage_key_inner, &table_bytes)
-                        });
-                        Some(ActiveOperation::SyncAccessFlush { reply })
-                    }
-                    Err(error) => {
-                        if let Err(send_error) =
-                            reply.send(FileSystemSyncReply::Flushed(Err(error)))
-                        {
-                            log::error!("failed to send file system sync reply: {send_error}");
-                        }
-                        None
-                    }
-                }
-            }
+            } => self.sync_access_flush(&key, operation_id, content_process, env, access_id, reply),
             FileSystemRequest::SyncAccessClose {
                 reply,
                 content_process,
                 env,
                 access_id,
-            } => {
-                self.trace_start(&key, env);
-                let prepared = self.prepare_sync_close(content_process, env, access_id);
-                match prepared {
-                    Ok((state, path, root, table_bytes)) => {
-                        let storage_key_inner = state.storage_key.clone();
-                        self.submit_operation_io(
-                            storage_key,
-                            operation_id,
-                            move || -> Result<(), FileSystemError> {
-                                let file = fs::OpenOptions::new()
-                                    .read(true)
-                                    .write(true)
-                                    .open(&path)
-                                    .map_err(|error| {
-                                        FileSystemError::new("UnknownError", &error.to_string())
-                                    })?;
-                                file.sync_all().map_err(|error| {
-                                    FileSystemError::new("UnknownError", &error.to_string())
-                                })?;
-                                write_storage_table(&root, &storage_key_inner, &table_bytes)
-                            },
-                        );
-                        Some(ActiveOperation::SyncAccessClose {
-                            env,
-                            content_process,
-                            reply,
-                            access_id,
-                            state,
-                        })
-                    }
-                    Err(error) => {
-                        if let Ok(state) = self.access_owned(content_process, env, access_id) {
-                            self.finish_sync_close(access_id, state);
-                        }
-                        self.trace_event(&key, "CloseSteps", vec![env.to_string()]);
-                        if let Err(send_error) = reply.send(FileSystemSyncReply::Closed(Err(error)))
-                        {
-                            log::error!("failed to send file system sync reply: {send_error}");
-                        }
-                        None
-                    }
-                }
-            }
+            } => self.sync_access_close(&key, operation_id, content_process, env, access_id, reply),
             FileSystemRequest::ReadBlobSync {
                 reply,
                 content_process,
                 storage_key: request_storage_key,
                 blob,
-            } => {
-                let prepared = if !self
-                    .storage_key_is_authorized(content_process, &request_storage_key)
-                {
-                    Err(FileSystemError::new(
-                        "SecurityError",
-                        "the storage key is not authorized",
-                    ))
-                } else {
-                    self.require_storage_key(&request_storage_key)
-                        .and_then(|()| {
-                            self.prepare_blob_segments(content_process, &request_storage_key, &blob)
-                        })
-                };
-                match prepared {
-                    Ok(segments) => {
-                        self.submit_operation_io(storage_key, operation_id, move || {
-                            read_blob_segments(segments)
-                        });
-                        Some(ActiveOperation::ReadBlobSync { reply })
-                    }
-                    Err(error) => {
-                        if let Err(send_error) = reply.send(Err(error)) {
-                            log::error!("failed to send file system blob sync reply: {send_error}");
-                        }
-                        None
-                    }
-                }
-            }
+            } => self.read_blob_sync(
+                &key,
+                operation_id,
+                content_process,
+                request_storage_key,
+                blob,
+                reply,
+            ),
             FileSystemRequest::GetStream {
                 reply,
                 content_process,
@@ -2358,53 +1832,16 @@ impl FileSystemManager {
                 storage_key: request_storage_key,
                 stream_id,
                 blob,
-            } => {
-                self.trace_start(&key, env);
-                let reference_entry = blob.byte_sequence.iter().find_map(|part| match part {
-                    SerializedBlobPart::File { snapshot_state, .. } => Some(snapshot_state.entry),
-                    SerializedBlobPart::Bytes(_) => None,
-                });
-                let prepared = self.prepare_stream(content_process, &request_storage_key, &blob);
-                match prepared {
-                    Ok(prepared_stream) => {
-                        self.submit_operation_io(storage_key, operation_id, move || {
-                            open_prepared_stream(prepared_stream)
-                        });
-                        Some(ActiveOperation::GetStream {
-                            env,
-                            content_process,
-                            request_storage_key,
-                            stream_id,
-                            reply,
-                            reference_entry,
-                        })
-                    }
-                    Err(error) => {
-                        self.trace_event(&key, "GetStreamSteps", vec![env.to_string()]);
-                        let lock_state = reference_entry
-                            .and_then(|entry_id| self.entries.get(&entry_id))
-                            .map(|entry| lock_state_name(entry.lock))
-                            .unwrap_or("open");
-                        self.trace_event(
-                            &key,
-                            "ReadChunk",
-                            vec![
-                                env.to_string(),
-                                stream_id.to_string(),
-                                lock_state.to_owned(),
-                            ],
-                        );
-                        self.send_task(
-                            &reply,
-                            FileSystemTask::StreamChunk {
-                                stream_id,
-                                result: Err(error),
-                            },
-                        );
-                        None
-                    }
-                }
-            }
+            } => self.get_stream(
+                &key,
+                operation_id,
+                content_process,
+                env,
+                request_storage_key,
+                stream_id,
+                blob,
+                reply,
+            ),
             FileSystemRequest::ReleaseEnvironment { .. }
             | FileSystemRequest::ReleaseContentProcess { .. }
             | FileSystemRequest::CancelStream { .. } => {
@@ -2430,15 +1867,33 @@ impl FileSystemManager {
         } = request;
         let prepared = self.prepare_blob_fetch_segments(content_process, storage_key, &blob);
         match prepared {
-            Ok(segments) => {
-                self.submit_operation_io(storage_key, operation_id, move || {
-                    read_blob_segments(segments)
-                });
+            Ok(plan) => {
+                if plan.file_specs.is_empty() {
+                    let result = assemble_blob_read(plan, Vec::new())
+                        .map(|body| FetchResponse {
+                            final_url,
+                            status: 200,
+                            content_type,
+                            body,
+                        })
+                        .map_err(|error| format_file_system_error(&error));
+                    if let Err(send_error) = reply.send((request_id, result)) {
+                        log::error!("failed to send blob fetch response to net: {send_error}");
+                    }
+                    return None;
+                }
+                let file_specs = plan.file_specs.clone();
+                self.submit_operation_io(
+                    storage_key,
+                    operation_id,
+                    FileSystemIoOperation::ReadReferencedFiles { specs: file_specs },
+                );
                 Some(ActiveOperation::BlobFetch {
                     request_id,
                     reply,
                     final_url,
                     content_type,
+                    plan,
                 })
             }
             Err(error) => {
@@ -2464,16 +1919,20 @@ impl FileSystemManager {
             record,
             reply,
         } = request;
-        let prepared = self.prepare_copy_record_paths(content_process, storage_key, &record);
+        let prepared = self.prepare_copy_record(content_process, storage_key, record);
         match prepared {
-            Ok(paths) => {
-                self.submit_operation_io(storage_key, operation_id, move || {
-                    copy_record_files(record, paths)
-                });
+            Ok(plan) => {
+                let file_specs = plan.file_specs.clone();
+                self.submit_operation_io(
+                    storage_key,
+                    operation_id,
+                    FileSystemIoOperation::ReadReferencedFiles { specs: file_specs },
+                );
                 Some(ActiveOperation::CopyRecord {
                     copy_id,
                     reply,
                     content_process,
+                    plan,
                 })
             }
             Err(error) => {
@@ -2493,11 +1952,14 @@ impl FileSystemManager {
         &mut self,
         storage_key: &str,
         operation: ActiveOperation,
-        result: FileSystemIoResult,
+        result: Result<FileSystemIoOutput, FileSystemError>,
     ) {
         match operation {
             ActiveOperation::LoadStorageKey => {
-                let result = take_io_value::<LoadedStorageKey>(result, "load storage key");
+                let result = take_io_output(result, "load storage key", |output| match output {
+                    FileSystemIoOutput::LoadedStorageKey(loaded) => Some(loaded),
+                    _ => None,
+                });
                 self.finish_load_storage_key(storage_key.to_owned(), result);
             }
             ActiveOperation::CreateChild {
@@ -2508,7 +1970,10 @@ impl FileSystemManager {
                 locator,
                 entry,
             } => {
-                let created = take_io_value::<()>(result, "create child");
+                let created = take_io_output(result, "create child", |output| match output {
+                    FileSystemIoOutput::CreatedChild => Some(()),
+                    _ => None,
+                });
                 let created_entry = if created.is_ok() {
                     let entry_id = entry.id;
                     self.insert_entry_indexes(&entry);
@@ -2534,7 +1999,10 @@ impl FileSystemManager {
                 call,
                 entries,
             } => {
-                let result = take_io_value::<()>(result, "remove entry");
+                let result = take_io_output(result, "remove entry", |output| match output {
+                    FileSystemIoOutput::RemovedEntry => Some(()),
+                    _ => None,
+                });
                 let outcome = match result {
                     Ok(()) => {
                         for entry in &entries {
@@ -2554,7 +2022,10 @@ impl FileSystemManager {
                 call,
                 entry,
             } => {
-                let size_result = take_io_value::<u64>(result, "get file");
+                let size_result = take_io_output(result, "get file", |output| match output {
+                    FileSystemIoOutput::FileSize(size) => Some(size),
+                    _ => None,
+                });
                 let outcome = size_result.map(|size| {
                     let reference = self.sign_reference(&entry, entry.version);
                     let Entry {
@@ -2586,7 +2057,11 @@ impl FileSystemManager {
                 entry_id,
                 swap_path,
             } => {
-                let create_result = take_io_value::<()>(result, "create writable");
+                let create_result =
+                    take_io_output(result, "create writable", |output| match output {
+                        FileSystemIoOutput::WritableSwapCreated => Some(()),
+                        _ => None,
+                    });
                 let outcome = if create_result.is_ok() {
                     assert!(
                         self.file_entry_lock_take(entry_id, false),
@@ -2632,8 +2107,31 @@ impl FileSystemManager {
                 reply,
                 call,
                 kind,
+                preparation_error,
             } => {
-                let disk_result = take_io_value::<WriteChunkDisk>(result, "write chunk");
+                let disk_result = match preparation_error {
+                    Some(error) => {
+                        match result {
+                            Ok(FileSystemIoOutput::SwapFilesRemoved) => {}
+                            Ok(_) => {
+                                panic!("write chunk file system worker returned the wrong output")
+                            }
+                            Err(job_error) => {
+                                log::error!(
+                                    "failed to remove failed write's swap file: {}: {}",
+                                    job_error.name,
+                                    job_error.message
+                                );
+                            }
+                        }
+                        Err(error)
+                    }
+                    None => match result {
+                        Ok(FileSystemIoOutput::WriteChunk(disk)) => Ok(disk),
+                        Ok(_) => panic!("write chunk file system worker returned the wrong output"),
+                        Err(error) => Err(error),
+                    },
+                };
                 self.complete_write_chunk(
                     storage_key,
                     env,
@@ -2653,7 +2151,11 @@ impl FileSystemManager {
                 new_version,
                 new_last_modified,
             } => {
-                let close_result = take_io_value::<()>(result, "close writable");
+                let close_result =
+                    take_io_output(result, "close writable", |output| match output {
+                        FileSystemIoOutput::WritableClosed => Some(()),
+                        _ => None,
+                    });
                 if close_result.is_ok()
                     && let Some(entry) = self.entries.get_mut(&entry_id)
                 {
@@ -2674,6 +2176,17 @@ impl FileSystemManager {
                 );
             }
             ActiveOperation::AbortWritable { env, stream_id } => {
+                let result = take_io_output(result, "abort writable", |output| match output {
+                    FileSystemIoOutput::SwapFilesRemoved => Some(()),
+                    _ => None,
+                });
+                if let Err(error) = result {
+                    log::error!(
+                        "failed to remove writable swap files: {}: {}",
+                        error.name,
+                        error.message
+                    );
+                }
                 self.drop_writable_state(stream_id);
                 self.trace_event(storage_key, "AbortAlgorithmSteps", vec![env.to_string()]);
             }
@@ -2682,7 +2195,12 @@ impl FileSystemManager {
                 reply,
                 access_id,
             } => {
-                let result = take_io_value::<(Vec<u8>, u64)>(result, "sync read");
+                let result = take_io_output(result, "sync read", |output| match output {
+                    FileSystemIoOutput::SyncRead { bytes, next_cursor } => {
+                        Some((bytes, next_cursor))
+                    }
+                    _ => None,
+                });
                 self.trace_event(storage_key, "ReadSteps", vec![env.to_string()]);
                 let reply_value = match result {
                     Ok((bytes, next_cursor)) => {
@@ -2704,7 +2222,14 @@ impl FileSystemManager {
                 data_len,
                 at,
             } => {
-                let result = take_io_value::<(u64, u64, i64)>(result, "sync write");
+                let result = take_io_output(result, "sync write", |output| match output {
+                    FileSystemIoOutput::SyncWrite {
+                        cursor,
+                        new_version,
+                        new_last_modified,
+                    } => Some((cursor, new_version, new_last_modified)),
+                    _ => None,
+                });
                 self.trace_event(storage_key, "WriteSteps", vec![env.to_string()]);
                 match result {
                     Ok((cursor, new_version, new_last_modified)) => {
@@ -2738,7 +2263,13 @@ impl FileSystemManager {
                 access_id,
                 new_size,
             } => {
-                let result = take_io_value::<(u64, i64)>(result, "sync truncate");
+                let result = take_io_output(result, "sync truncate", |output| match output {
+                    FileSystemIoOutput::SyncTruncate {
+                        new_version,
+                        new_last_modified,
+                    } => Some((new_version, new_last_modified)),
+                    _ => None,
+                });
                 let reply_value = match result {
                     Ok((new_version, new_last_modified)) => {
                         if let Some(state) = self.accesses.get_mut(&access_id) {
@@ -2761,13 +2292,19 @@ impl FileSystemManager {
                 }
             }
             ActiveOperation::SyncAccessGetSize { reply } => {
-                let result = take_io_value::<u64>(result, "sync get size");
+                let result = take_io_output(result, "sync get size", |output| match output {
+                    FileSystemIoOutput::FileSize(size) => Some(size),
+                    _ => None,
+                });
                 if let Err(send_error) = reply.send(FileSystemSyncReply::Size(result)) {
                     log::error!("failed to send file system sync reply: {send_error}");
                 }
             }
             ActiveOperation::SyncAccessFlush { reply } => {
-                let result = take_io_value::<()>(result, "sync flush");
+                let result = take_io_output(result, "sync flush", |output| match output {
+                    FileSystemIoOutput::SyncFlushed => Some(()),
+                    _ => None,
+                });
                 if let Err(send_error) = reply.send(FileSystemSyncReply::Flushed(result)) {
                     log::error!("failed to send file system sync reply: {send_error}");
                 }
@@ -2779,7 +2316,10 @@ impl FileSystemManager {
                 access_id,
                 state,
             } => {
-                let disk_result = take_io_value::<()>(result, "sync close");
+                let disk_result = take_io_output(result, "sync close", |output| match output {
+                    FileSystemIoOutput::SyncClosed => Some(()),
+                    _ => None,
+                });
                 let result = match disk_result {
                     Ok(()) => {
                         self.finish_sync_close(access_id, state);
@@ -2797,9 +2337,13 @@ impl FileSystemManager {
                     log::error!("failed to send file system sync reply: {send_error}");
                 }
             }
-            ActiveOperation::ReadBlobSync { reply } => {
-                let result =
-                    take_io_value::<Vec<u8>>(result, "read blob sync").map(SharedBytes::from_vec);
+            ActiveOperation::ReadBlobSync { reply, plan } => {
+                let result = take_io_output(result, "read blob sync", |output| match output {
+                    FileSystemIoOutput::FileRanges(ranges) => Some(ranges),
+                    _ => None,
+                })
+                .and_then(|ranges| assemble_blob_read(plan, ranges))
+                .map(SharedBytes::from_vec);
                 if let Err(send_error) = reply.send(result) {
                     log::error!("failed to send file system blob sync reply: {send_error}");
                 }
@@ -2811,9 +2355,14 @@ impl FileSystemManager {
                 stream_id,
                 reply,
                 reference_entry,
+                prepared,
             } => {
                 self.trace_event(storage_key, "GetStreamSteps", vec![env.to_string()]);
-                let opened = take_io_value::<OpenedStream>(result, "open stream");
+                let opened = take_io_output(result, "open stream", |output| match output {
+                    FileSystemIoOutput::ClampedFileRanges(opened) => Some(opened),
+                    _ => None,
+                })
+                .map(|opened| open_prepared_stream(prepared, opened));
                 match opened {
                     Ok(opened) => {
                         let first_entry = opened
@@ -2880,15 +2429,20 @@ impl FileSystemManager {
                 reply,
                 final_url,
                 content_type,
+                plan,
             } => {
-                let result = take_io_value::<Vec<u8>>(result, "blob fetch")
-                    .map(|body| FetchResponse {
-                        final_url,
-                        status: 200,
-                        content_type,
-                        body,
-                    })
-                    .map_err(|error| format_file_system_error(&error));
+                let result = take_io_output(result, "blob fetch", |output| match output {
+                    FileSystemIoOutput::FileRanges(ranges) => Some(ranges),
+                    _ => None,
+                })
+                .and_then(|ranges| assemble_blob_read(plan, ranges))
+                .map(|body| FetchResponse {
+                    final_url,
+                    status: 200,
+                    content_type,
+                    body,
+                })
+                .map_err(|error| format_file_system_error(&error));
                 if let Err(send_error) = reply.send((request_id, result)) {
                     log::error!("failed to send blob fetch response to net: {send_error}");
                 }
@@ -2897,8 +2451,13 @@ impl FileSystemManager {
                 copy_id,
                 reply,
                 content_process,
+                plan,
             } => {
-                let result = take_io_value::<SerializedRecord>(result, "copy record");
+                let result = take_io_output(result, "copy record", |output| match output {
+                    FileSystemIoOutput::FileRanges(ranges) => Some(ranges),
+                    _ => None,
+                })
+                .and_then(|ranges| assemble_copy_record(plan, ranges));
                 if let Err(send_error) = reply.send((copy_id, result)) {
                     log::error!(
                         "failed to send file system copy reply for process {} storage key {}: {send_error:?}",
@@ -2911,10 +2470,33 @@ impl FileSystemManager {
                 content_process,
                 env,
             } => {
+                let result = take_io_output(result, "release environment", |output| match output {
+                    FileSystemIoOutput::SwapFilesRemoved => Some(()),
+                    _ => None,
+                });
+                if let Err(error) = result {
+                    log::error!(
+                        "failed to remove environment swap files: {}: {}",
+                        error.name,
+                        error.message
+                    );
+                }
                 self.release_environment_for_storage_key(content_process, env, storage_key);
                 self.trace_event(storage_key, "ReleaseEnvironment", vec![env.to_string()]);
             }
             ActiveOperation::ReleaseContentProcess { content_process } => {
+                let result =
+                    take_io_output(result, "release content process", |output| match output {
+                        FileSystemIoOutput::SwapFilesRemoved => Some(()),
+                        _ => None,
+                    });
+                if let Err(error) = result {
+                    log::error!(
+                        "failed to remove content process swap files: {}: {}",
+                        error.name,
+                        error.message
+                    );
+                }
                 self.release_content_process_for_storage_key(content_process, storage_key);
             }
         }

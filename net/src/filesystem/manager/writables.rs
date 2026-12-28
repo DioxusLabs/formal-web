@@ -12,6 +12,8 @@ use ipc_messages::filesystem::{
 use uuid::Uuid;
 
 use super::blob_reads::{FileReadSpec, open_reference_file};
+use super::io::FileSystemIoOperation;
+use super::persistence::now_ms;
 use super::{
     ActiveOperation, FileSystemManager, LOCK_OPEN, LOCK_SHARED, MAX_FILE_SIZE, STREAM_CHUNK_SIZE,
     WriteChunkDisk, WriteChunkKind,
@@ -28,9 +30,10 @@ pub(super) struct WritableState {
     pub(super) open: bool,
 }
 
-type WriteBlobCopyPreparation = (Vec<WriteSegment>, u64, bool);
+pub(super) type WriteBlobCopyPreparation = (Vec<WriteSegment>, u64, bool);
+type CloseWritablePreparation = (WritableState, PathBuf, u64, i64, Vec<u8>, PathBuf);
 
-enum WriteSegment {
+pub(super) enum WriteSegment {
     Bytes(Vec<u8>),
     File(FileReadSpec),
 }
@@ -108,7 +111,7 @@ fn write_blob_parts_in_chunks(
     Ok((cursor, chunks))
 }
 
-fn write_blob_copy_to_swap(
+pub(super) fn write_blob_copy_to_swap(
     swap_path: &Path,
     prepared: WriteBlobCopyPreparation,
 ) -> Result<(u64, Vec<String>), FileSystemError> {
@@ -131,7 +134,7 @@ fn write_blob_copy_to_swap(
     write_blob_parts_in_chunks(swap, &segments, write_position, old_size, collect_chunks)
 }
 
-fn write_inline_to_swap(
+pub(super) fn write_inline_to_swap(
     swap_path: &Path,
     data_bytes: &[u8],
     write_position: u64,
@@ -161,7 +164,7 @@ fn write_inline_to_swap(
     Ok(end)
 }
 
-fn truncate_swap(swap_path: &Path, size: u64) -> Result<(), FileSystemError> {
+pub(super) fn truncate_swap(swap_path: &Path, size: u64) -> Result<(), FileSystemError> {
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -223,23 +226,206 @@ impl FileSystemManager {
         }
     }
 
-    /// Validates and collects every file reference in a record for
-    /// IndexedDB's put(value, key) algorithm.
+    /// <https://fs.spec.whatwg.org/#dom-filesystemfilehandle-createwritable>
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn create_writable(
+        &mut self,
+        storage_key: &str,
+        operation_id: u64,
+        content_process: Uuid,
+        env: EventLoopId,
+        request_storage_key: String,
+        locator: SignedLocator,
+        keep_existing_data: bool,
+        reply: FileSystemReplyTarget,
+        call: FileSystemId,
+    ) -> Option<ActiveOperation> {
+        self.trace_start(storage_key, env);
+        // Step 5.1: Let entry be the result of locating an entry given locator.
+        // Step 5.2: Let accessResult be the result of running entry’s request access given "readwrite".
+        // Step 5.5: Assert: entry is a file entry.
+        // Step 5.6: Let lockResult be the result of taking a lock with "shared" on entry.
+        let prepared =
+            self.prepare_create_writable(content_process, &request_storage_key, &locator);
+        match prepared {
+            Ok((entry_id, entry_path, swap_directory, swap_path)) => {
+                // Step 5.7.3.1: Set stream’s [[buffer]] to a copy of entry’s binary data.
+                self.submit_operation_io(
+                    storage_key,
+                    operation_id,
+                    FileSystemIoOperation::CreateWritableSwap {
+                        swap_directory,
+                        entry_path,
+                        swap_path: swap_path.clone(),
+                        keep_existing_data,
+                    },
+                );
+                Some(ActiveOperation::CreateWritable {
+                    env,
+                    content_process,
+                    request_storage_key,
+                    reply,
+                    call,
+                    entry_id,
+                    swap_path,
+                })
+            }
+            Err(error) => {
+                self.trace_event(
+                    storage_key,
+                    "CreateWritableSteps",
+                    vec![env.to_string(), String::from("0")],
+                );
+                self.settle(&reply, call, Err(error));
+                None
+            }
+        }
+    }
+
+    /// <https://fs.spec.whatwg.org/#create-a-new-filesystemwritablefilestream>
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn close_writable(
+        &mut self,
+        storage_key: &str,
+        operation_id: u64,
+        content_process: Uuid,
+        env: EventLoopId,
+        request_storage_key: String,
+        stream_id: FileSystemId,
+        reply: FileSystemReplyTarget,
+        call: FileSystemId,
+    ) -> Option<ActiveOperation> {
+        self.trace_start(storage_key, env);
+        // Step 4.2.1: Let accessResult be the result of running file’s query access given "readwrite".
+        // Step 4.2.2.3: Set stream’s [[file]]’s binary data to stream’s [[buffer]].
+        // Step 4.2.2.4.1: Release the lock on stream’s [[file]].
+        let prepared = (|| -> Result<CloseWritablePreparation, FileSystemError> {
+            let state =
+                self.writable_owned(content_process, env, &request_storage_key, stream_id)?;
+            let entry = self
+                .entries
+                .get(&state.entry)
+                .cloned()
+                .ok_or_else(|| FileSystemError::new("NotReadableError", "the file is gone"))?;
+            assert!(
+                entry.present,
+                "LockedEntriesArePresent: close writes absent entry {}",
+                state.entry
+            );
+            assert!(
+                entry.lock != LOCK_OPEN,
+                "ContentsChangeUnderALock: close writes entry {} without a lock",
+                state.entry
+            );
+            let new_version = entry.version + 1;
+            let new_last_modified = now_ms();
+            let disk_path = self.entry_data_path(&entry);
+            let mut persisted = self.persisted_entries_for(&request_storage_key);
+            if let Some(persisted_entry) = persisted.iter_mut().find(|item| item.id == entry.id) {
+                persisted_entry.version = new_version;
+                persisted_entry.last_modified_ms = new_last_modified;
+            }
+            let table_bytes = self.serialize_persisted_table(&request_storage_key, persisted)?;
+            Ok((
+                state,
+                disk_path,
+                new_version,
+                new_last_modified,
+                table_bytes,
+                self.root.clone(),
+            ))
+        })();
+        match prepared {
+            Ok((state, disk_path, new_version, new_last_modified, table_bytes, root)) => {
+                let swap_path = state.swap_path.clone();
+                let storage_key_inner = state.storage_key.clone();
+                let entry_id = state.entry;
+                self.submit_operation_io(
+                    storage_key,
+                    operation_id,
+                    FileSystemIoOperation::CloseWritable {
+                        swap_path: swap_path.clone(),
+                        disk_path,
+                        root,
+                        storage_key: storage_key_inner,
+                        table_bytes,
+                    },
+                );
+                Some(ActiveOperation::CloseWritable {
+                    env,
+                    stream_id,
+                    reply,
+                    call,
+                    entry_id,
+                    new_version,
+                    new_last_modified,
+                })
+            }
+            Err(error) => {
+                self.trace_event(
+                    storage_key,
+                    "CloseAlgorithmSteps",
+                    vec![env.to_string(), String::from("true")],
+                );
+                self.settle(&reply, call, Err(error));
+                None
+            }
+        }
+    }
+
+    /// <https://fs.spec.whatwg.org/#create-a-new-filesystemwritablefilestream>
+    pub(super) fn abort_writable(
+        &mut self,
+        storage_key: &str,
+        operation_id: u64,
+        content_process: Uuid,
+        env: EventLoopId,
+        stream_id: FileSystemId,
+    ) -> Option<ActiveOperation> {
+        self.trace_start(storage_key, env);
+        // Step 5.1.1: Release the lock on stream’s [[file]].
+        let swap_path = self
+            .writables
+            .get(&stream_id)
+            .filter(|state| {
+                state.open && state.content_process == content_process && state.env == env
+            })
+            .map(|state| state.swap_path.clone());
+        match swap_path {
+            Some(path) => {
+                self.submit_operation_io(
+                    storage_key,
+                    operation_id,
+                    FileSystemIoOperation::RemoveSwapFiles { paths: vec![path] },
+                );
+                Some(ActiveOperation::AbortWritable { env, stream_id })
+            }
+            None => {
+                self.trace_event(storage_key, "AbortAlgorithmSteps", vec![env.to_string()]);
+                None
+            }
+        }
+    }
+
+    /// <https://fs.spec.whatwg.org/#dom-filesystemfilehandle-createwritable>
     pub(super) fn prepare_create_writable(
         &mut self,
         content_process: Uuid,
         storage_key: &str,
         locator: &SignedLocator,
     ) -> Result<(u64, PathBuf, PathBuf, PathBuf), FileSystemError> {
+        // Step 5.1: Let entry be the result of locating an entry given locator.
         let entry_id = self.read_locator_checked(content_process, storage_key, locator)?;
         let entry = self
             .entries
             .get(&entry_id)
             .cloned()
             .ok_or_else(|| FileSystemError::new("NotFoundError", "the file does not exist"))?;
+        // Step 5.5: Assert: entry is a file entry.
         if entry.kind != FileSystemHandleKind::File {
             return Err(FileSystemError::new("TypeMismatchError", "not a file"));
         }
+        // Step 5.6: Let lockResult be the result of taking a lock with "shared" on entry.
         if !matches!(entry.lock, LOCK_OPEN | LOCK_SHARED) {
             return Err(FileSystemError::new(
                 "NoModificationAllowedError",
@@ -256,6 +442,9 @@ impl FileSystemManager {
         ))
     }
 
+    /// Resolves the Blob parts of a write-a-chunk command to in-memory bytes or
+    /// referenced file ranges (<https://fs.spec.whatwg.org/#write-a-chunk> steps
+    /// 3.2.3.7.1 and 3.2.3.8).
     fn prepare_write_blob_copy(
         &self,
         content_process: Uuid,
@@ -348,6 +537,7 @@ impl FileSystemManager {
         Ok((segments, write_position, collect_chunks))
     }
 
+    /// <https://fs.spec.whatwg.org/#write-a-chunk>
     #[allow(clippy::too_many_arguments)]
     pub(super) fn begin_write_chunk(
         &mut self,
@@ -361,6 +551,7 @@ impl FileSystemManager {
         reply: FileSystemReplyTarget,
         call: FileSystemId,
     ) -> Option<ActiveOperation> {
+        // Step 3.2.2: Let command be input["type"] if input is a dictionary; otherwise "write".
         let state = match self.writable_owned(content_process, env, request_storage_key, stream_id)
         {
             Ok(state) => state,
@@ -370,6 +561,9 @@ impl FileSystemManager {
             }
         };
         match chunk {
+            // Step 3.2.3: If command is "write":
+            // Step 3.2.3.7: Otherwise, if data is a Blob:
+            // Step 3.2.3.7.1: Let dataBytes be the result of performing the read operation on data. If this throws an exception, reject p with that exception and abort these steps.
             FileSystemWriteChunk::Write {
                 data: FileSystemWriteData::Blob(blob),
                 position,
@@ -386,83 +580,78 @@ impl FileSystemManager {
                     position,
                 );
                 let swap_path = state.swap_path;
-                match prepared {
+                let preparation_error = match prepared {
                     Ok(prepared) => {
                         self.submit_operation_io(
                             storage_key,
                             operation_id,
-                            move || -> Result<WriteChunkDisk, FileSystemError> {
-                                let result = write_blob_copy_to_swap(&swap_path, prepared);
-                                if result.is_err() {
-                                    remove_swap_file(&swap_path);
-                                }
-                                result.map(|(seek_end, chunks)| WriteChunkDisk {
-                                    seek_end: Some(seek_end),
-                                    chunks,
-                                })
+                            FileSystemIoOperation::WriteBlobCopy {
+                                swap_path: swap_path.clone(),
+                                prepared,
                             },
                         );
+                        None
                     }
                     Err(error) => {
                         self.submit_operation_io(
                             storage_key,
                             operation_id,
-                            move || -> Result<WriteChunkDisk, FileSystemError> {
-                                remove_swap_file(&swap_path);
-                                Err(error)
+                            FileSystemIoOperation::RemoveSwapFiles {
+                                paths: vec![swap_path.clone()],
                             },
                         );
+                        Some(error)
                     }
-                }
+                };
                 Some(ActiveOperation::WriteChunk {
                     env,
                     stream_id,
                     reply,
                     call,
                     kind: WriteChunkKind::BlobCopy,
+                    preparation_error,
                 })
             }
+            // Step 3.2.3.6: If data is a BufferSource, let dataBytes be a copy of data.
+            // Step 3.2.3.8.2: Let dataBytes be the result of UTF-8 encoding data.
             FileSystemWriteChunk::Write { data, position } => {
                 let inline = prepare_write_inline(data, &state, position);
                 let write_position = position.unwrap_or(state.seek_offset);
                 let swap_path = state.swap_path;
-                match inline {
+                let preparation_error = match inline {
                     Ok(data_bytes) => {
                         self.submit_operation_io(
                             storage_key,
                             operation_id,
-                            move || -> Result<WriteChunkDisk, FileSystemError> {
-                                let result =
-                                    write_inline_to_swap(&swap_path, &data_bytes, write_position);
-                                if result.is_err() {
-                                    remove_swap_file(&swap_path);
-                                }
-                                result.map(|seek_end| WriteChunkDisk {
-                                    seek_end: Some(seek_end),
-                                    chunks: Vec::new(),
-                                })
+                            FileSystemIoOperation::WriteInline {
+                                swap_path: swap_path.clone(),
+                                data: data_bytes,
+                                write_position,
                             },
                         );
+                        None
                     }
                     Err(error) => {
                         self.submit_operation_io(
                             storage_key,
                             operation_id,
-                            move || -> Result<WriteChunkDisk, FileSystemError> {
-                                remove_swap_file(&swap_path);
-                                Err(error)
+                            FileSystemIoOperation::RemoveSwapFiles {
+                                paths: vec![swap_path.clone()],
                             },
                         );
+                        Some(error)
                     }
-                }
+                };
                 Some(ActiveOperation::WriteChunk {
                     env,
                     stream_id,
                     reply,
                     call,
                     kind: WriteChunkKind::Inline,
+                    preparation_error,
                 })
             }
+            // Step 3.2.4.3: Set stream’s [[seekOffset]] to chunk["position"].
             FileSystemWriteChunk::Seek { position } => {
                 if let Some(state) = self.writables.get_mut(&stream_id) {
                     state.seek_offset = position;
@@ -471,48 +660,47 @@ impl FileSystemManager {
                 self.settle(&reply, call, Ok(FileSystemTaskValue::Undefined));
                 None
             }
+            // Step 3.2.5.5: If newSize is larger than oldSize:
+            // Step 3.2.5.6: Otherwise, if newSize is smaller than oldSize:
+            // Step 3.2.5.7: If stream’s [[seekOffset]] is bigger than newSize, set stream’s [[seekOffset]] to newSize.
             FileSystemWriteChunk::Truncate { size } => {
                 let swap_path = state.swap_path;
-                if size > MAX_FILE_SIZE {
-                    let error = FileSystemError::new(
-                        "QuotaExceededError",
-                        "the truncate exceeds the file size limit",
-                    );
+                let preparation_error = if size > MAX_FILE_SIZE {
                     self.submit_operation_io(
                         storage_key,
                         operation_id,
-                        move || -> Result<WriteChunkDisk, FileSystemError> {
-                            remove_swap_file(&swap_path);
-                            Err(error)
+                        FileSystemIoOperation::RemoveSwapFiles {
+                            paths: vec![swap_path.clone()],
                         },
                     );
+                    Some(FileSystemError::new(
+                        "QuotaExceededError",
+                        "the truncate exceeds the file size limit",
+                    ))
                 } else {
                     self.submit_operation_io(
                         storage_key,
                         operation_id,
-                        move || -> Result<WriteChunkDisk, FileSystemError> {
-                            let result = truncate_swap(&swap_path, size);
-                            if result.is_err() {
-                                remove_swap_file(&swap_path);
-                            }
-                            result.map(|()| WriteChunkDisk {
-                                seek_end: None,
-                                chunks: Vec::new(),
-                            })
+                        FileSystemIoOperation::TruncateSwap {
+                            swap_path: swap_path.clone(),
+                            size,
                         },
                     );
-                }
+                    None
+                };
                 Some(ActiveOperation::WriteChunk {
                     env,
                     stream_id,
                     reply,
                     call,
                     kind: WriteChunkKind::Truncate { size },
+                    preparation_error,
                 })
             }
         }
     }
 
+    /// <https://fs.spec.whatwg.org/#write-a-chunk>
     #[allow(clippy::too_many_arguments)]
     pub(super) fn complete_write_chunk(
         &mut self,
@@ -524,6 +712,7 @@ impl FileSystemManager {
         kind: WriteChunkKind,
         result: Result<WriteChunkDisk, FileSystemError>,
     ) {
+        // Step 3.2.3.15: Set stream’s [[seekOffset]] to writePosition + data’s length.
         self.trace_event(storage_key, "WriteAChunkSteps", vec![env.to_string()]);
         match result {
             Ok(outcome) => {

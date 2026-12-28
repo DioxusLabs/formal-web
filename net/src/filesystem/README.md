@@ -3,7 +3,13 @@
 Runs the parallel state of <https://fs.spec.whatwg.org/> on one manager thread
 (`manager.rs`).  The manager keeps one file system queue per storage key and
 runs every operation's state-machine transitions on its own thread; the
-worker pool executes only actual file I/O.  A request stays at the head of its
+worker pool executes only actual file I/O.  `manager/io.rs` defines the
+worker jobs as explicit filesystem operations and returns typed results on the
+completion channel; all branching, state updates, lock changes and replies
+stay on the manager thread.  A blob read's loop (deciding the next chunk,
+reading in-memory bytes, queueing the content task, advancing the cursor and
+marking the read finished) is manager state in `manager/streams.rs`; only
+reading the file-backed byte ranges is submitted to the worker pool.  A request stays at the head of its
 key's queue until its disk work returns, and operations that need no disk work
 complete synchronously on the manager thread.  Different storage keys have
 independent queues and can run their disk work in parallel.  Entries are
@@ -59,7 +65,8 @@ file system pool in bounded chunks while their operation holds the key queue.
 The Indexed Database copy is asynchronous: the put request waits in the
 manager's pending-copy set until the file system manager reports completion.
 Indexed Database copies are ordered with the content's later file system
-requests by the net main loop's sequence barriers.  A `blob:` URL fetch's
+requests by the net main loop's sequence barriers; the barrier state machine is
+modelled by `verification/tla_specs/FileSystemBarrier.tla`.  A `blob:` URL fetch's
 referenced bytes are read on the file system pool; the fetch stays pending and
 the reply is sent on the fetch reply channel.
 

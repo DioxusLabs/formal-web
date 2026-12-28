@@ -3,13 +3,15 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
+use ipc::SharedBytes;
 use ipc_messages::filesystem::{
     FileReference, FileSystemError, FileSystemHandleKind, SerializedBlob, SerializedBlobPart,
 };
 use ipc_messages::safe_passing_of_structured_data::SerializedRecord;
 use uuid::Uuid;
 
-use super::{FileSystemManager, LOCK_OPEN, LOCK_SHARED, MAX_FILE_SIZE, STREAM_CHUNK_SIZE};
+use super::io::FileSystemIoOperation;
+use super::{ActiveOperation, FileSystemManager, LOCK_OPEN, LOCK_SHARED, MAX_FILE_SIZE};
 
 #[derive(Clone)]
 pub(super) struct FileReadSpec {
@@ -18,53 +20,42 @@ pub(super) struct FileReadSpec {
     pub(super) length: u64,
 }
 
-pub(super) enum BlobReadSegment {
+pub(super) enum BlobReadPart {
     Bytes(Vec<u8>),
-    File(FileReadSpec),
+    File,
 }
 
-/// Reads one file-referenced byte range in bounded chunks for
-/// <https://w3c.github.io/FileAPI/#snapshot-state> copies.
-pub(super) fn read_file_range_in_chunks(
-    file: &mut fs::File,
-    offset: u64,
-    length: u64,
+pub(super) struct BlobReadPlan {
+    pub(super) parts: Vec<BlobReadPart>,
+    pub(super) file_specs: Vec<FileReadSpec>,
+}
+
+pub(super) fn assemble_blob_read(
+    plan: BlobReadPlan,
+    file_ranges: Vec<Vec<u8>>,
 ) -> Result<Vec<u8>, FileSystemError> {
-    if length > MAX_FILE_SIZE {
-        return Err(FileSystemError::new(
-            "NotReadableError",
-            "the read range is too large",
-        ));
-    }
-    let file_length = file
-        .metadata()
-        .map_err(|error| FileSystemError::new("NotReadableError", &error.to_string()))?
-        .len();
-    let start = offset.min(file_length);
-    let end = offset.saturating_add(length).min(file_length);
-    let total = end.saturating_sub(start);
-    if total == 0 {
-        return Ok(Vec::new());
-    }
-    let total = usize::try_from(total)
-        .map_err(|_| FileSystemError::new("NotReadableError", "the read range is too large"))?;
-    file.seek(SeekFrom::Start(start))
-        .map_err(|error| FileSystemError::new("NotReadableError", &error.to_string()))?;
-    let mut output = Vec::with_capacity(total.min(STREAM_CHUNK_SIZE));
-    let mut remaining = total;
-    let mut buffer = [0u8; STREAM_CHUNK_SIZE];
-    while remaining > 0 {
-        let want = remaining.min(STREAM_CHUNK_SIZE);
-        let read = file
-            .read(&mut buffer[..want])
-            .map_err(|error| FileSystemError::new("NotReadableError", &error.to_string()))?;
-        if read == 0 {
-            break;
+    let mut bytes = Vec::new();
+    let mut file_ranges = file_ranges.into_iter();
+    for part in plan.parts {
+        let data = match part {
+            BlobReadPart::Bytes(data) => data,
+            BlobReadPart::File => file_ranges
+                .next()
+                .expect("blob file range result is present"),
+        };
+        if bytes.len().saturating_add(data.len()) as u64 > MAX_FILE_SIZE {
+            return Err(FileSystemError::new(
+                "QuotaExceededError",
+                "the blob exceeds the file size limit",
+            ));
         }
-        output.extend_from_slice(&buffer[..read]);
-        remaining -= read;
+        bytes.extend_from_slice(&data);
     }
-    Ok(output)
+    assert!(
+        file_ranges.next().is_none(),
+        "blob file range result count matches the plan"
+    );
+    Ok(bytes)
 }
 
 /// Opens a file reference range and clamps it to the file's current length
@@ -115,157 +106,232 @@ pub(super) fn read_reference_file(spec: &FileReadSpec) -> Result<Vec<u8>, FileSy
     read_open_file_range(file, start, length)
 }
 
-/// Reads the prepared byte-sequence parts of a blob URL fetch in one go.
-pub(super) fn read_blob_segments(
-    segments: Vec<BlobReadSegment>,
-) -> Result<Vec<u8>, FileSystemError> {
-    let mut bytes = Vec::new();
-    for segment in segments {
-        let data = match segment {
-            BlobReadSegment::Bytes(data) => data,
-            BlobReadSegment::File(spec) => read_reference_file(&spec)?,
-        };
-        if bytes.len().saturating_add(data.len()) as u64 > MAX_FILE_SIZE {
-            return Err(FileSystemError::new(
-                "QuotaExceededError",
-                "the blob exceeds the file size limit",
-            ));
-        }
-        bytes.extend_from_slice(&data);
-    }
-    Ok(bytes)
-}
-
 pub(super) fn format_file_system_error(error: &FileSystemError) -> String {
     format!("{}: {}", error.name, error.message)
 }
 
-/// Replaces each file-referenced byte-sequence part of a Blob with the bytes
-/// it denotes so the stored snapshot survives later file changes
-/// (<https://w3c.github.io/FileAPI/#serialization-steps>); in-memory bytes move
-/// through untouched.
-fn copy_blob_for_storage(
-    blob: SerializedBlob,
-    handles: &mut HashMap<u64, fs::File>,
-) -> Result<SerializedBlob, FileSystemError> {
-    let mut byte_sequence = Vec::with_capacity(blob.byte_sequence.len());
-    for part in blob.byte_sequence {
-        match part {
-            // In-memory bytes move through untouched; net only reads the
-            // file-referenced byte-sequence parts.
-            SerializedBlobPart::Bytes(data) => {
-                byte_sequence.push(SerializedBlobPart::Bytes(data));
-            }
-            SerializedBlobPart::File {
-                snapshot_state,
-                offset,
-                length,
-            } => {
-                let Some(file) = handles.get_mut(&snapshot_state.entry) else {
-                    return Err(FileSystemError::new(
-                        "NotReadableError",
-                        "the file was removed",
-                    ));
-                };
-                let data = read_file_range_in_chunks(file, offset, length)?;
-                byte_sequence.push(SerializedBlobPart::Bytes(data));
-            }
-        }
-    }
-    Ok(SerializedBlob {
-        type_: blob.type_,
-        byte_sequence,
-    })
+pub(super) struct CopyRecordPlan {
+    pub(super) record: SerializedRecord,
+    pub(super) file_specs: Vec<FileReadSpec>,
 }
 
-/// Replaces every file-referenced byte-sequence part in a serialized record
-/// before IndexedDB's put(value, key) algorithm stores it.
+fn collect_blob_file_specs(
+    blob: &SerializedBlob,
+    paths: &HashMap<u64, PathBuf>,
+    specs: &mut Vec<FileReadSpec>,
+) -> Result<(), FileSystemError> {
+    for part in &blob.byte_sequence {
+        if let SerializedBlobPart::File {
+            snapshot_state,
+            offset,
+            length,
+        } = part
+        {
+            let path = paths
+                .get(&snapshot_state.entry)
+                .cloned()
+                .ok_or_else(|| FileSystemError::new("NotReadableError", "the file was removed"))?;
+            specs.push(FileReadSpec {
+                path,
+                offset: *offset,
+                length: *length,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn collect_record_file_specs(
+    record: &SerializedRecord,
+    paths: &HashMap<u64, PathBuf>,
+    specs: &mut Vec<FileReadSpec>,
+) -> Result<(), FileSystemError> {
+    match record {
+        SerializedRecord::Blob(blob) => collect_blob_file_specs(blob, paths, specs)?,
+        SerializedRecord::File { blob, .. } => collect_blob_file_specs(blob, paths, specs)?,
+        SerializedRecord::Map(entries) => {
+            for (key, value) in entries {
+                collect_record_file_specs(key, paths, specs)?;
+                collect_record_file_specs(value, paths, specs)?;
+            }
+        }
+        SerializedRecord::Set(entries) => {
+            for entry in entries {
+                collect_record_file_specs(entry, paths, specs)?;
+            }
+        }
+        SerializedRecord::Array { properties, .. } | SerializedRecord::Object(properties) => {
+            for (_, value) in properties {
+                collect_record_file_specs(value, paths, specs)?;
+            }
+        }
+        SerializedRecord::Error {
+            cause: Some(cause), ..
+        } => collect_record_file_specs(cause, paths, specs)?,
+        SerializedRecord::PlatformObject { fields, .. } => {
+            for value in fields.values() {
+                collect_record_file_specs(value, paths, specs)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn copy_blob_for_storage(
+    blob: SerializedBlob,
+    file_ranges: &mut std::vec::IntoIter<Vec<u8>>,
+) -> SerializedBlob {
+    let byte_sequence = blob
+        .byte_sequence
+        .into_iter()
+        .map(|part| match part {
+            SerializedBlobPart::Bytes(data) => SerializedBlobPart::Bytes(data),
+            SerializedBlobPart::File { .. } => {
+                SerializedBlobPart::Bytes(file_ranges.next().expect("record file range is present"))
+            }
+        })
+        .collect();
+    SerializedBlob {
+        type_: blob.type_,
+        byte_sequence,
+    }
+}
+
 fn replace_file_references(
     record: SerializedRecord,
-    handles: &mut HashMap<u64, fs::File>,
-) -> Result<SerializedRecord, FileSystemError> {
+    file_ranges: &mut std::vec::IntoIter<Vec<u8>>,
+) -> SerializedRecord {
     match record {
-        SerializedRecord::Blob(blob) => Ok(SerializedRecord::Blob(copy_blob_for_storage(
-            blob, handles,
-        )?)),
+        SerializedRecord::Blob(blob) => {
+            SerializedRecord::Blob(copy_blob_for_storage(blob, file_ranges))
+        }
         SerializedRecord::File {
             blob,
             name,
             last_modified,
-        } => Ok(SerializedRecord::File {
-            blob: copy_blob_for_storage(blob, handles)?,
+        } => SerializedRecord::File {
+            blob: copy_blob_for_storage(blob, file_ranges),
             name,
             last_modified,
-        }),
-        SerializedRecord::Map(entries) => {
-            let mut copied = Vec::with_capacity(entries.len());
-            for (key, value) in entries {
-                copied.push((
-                    replace_file_references(key, handles)?,
-                    replace_file_references(value, handles)?,
-                ));
-            }
-            Ok(SerializedRecord::Map(copied))
-        }
-        SerializedRecord::Set(entries) => {
-            let mut copied = Vec::with_capacity(entries.len());
-            for entry in entries {
-                copied.push(replace_file_references(entry, handles)?);
-            }
-            Ok(SerializedRecord::Set(copied))
-        }
-        SerializedRecord::Array { length, properties } => {
-            let mut copied = Vec::with_capacity(properties.len());
-            for (key, value) in properties {
-                copied.push((key, replace_file_references(value, handles)?));
-            }
-            Ok(SerializedRecord::Array {
-                length,
-                properties: copied,
-            })
-        }
-        SerializedRecord::Object(properties) => {
-            let mut copied = Vec::with_capacity(properties.len());
-            for (key, value) in properties {
-                copied.push((key, replace_file_references(value, handles)?));
-            }
-            Ok(SerializedRecord::Object(copied))
-        }
+        },
+        SerializedRecord::Map(entries) => SerializedRecord::Map(
+            entries
+                .into_iter()
+                .map(|(key, value)| {
+                    (
+                        replace_file_references(key, file_ranges),
+                        replace_file_references(value, file_ranges),
+                    )
+                })
+                .collect(),
+        ),
+        SerializedRecord::Set(entries) => SerializedRecord::Set(
+            entries
+                .into_iter()
+                .map(|entry| replace_file_references(entry, file_ranges))
+                .collect(),
+        ),
+        SerializedRecord::Array { length, properties } => SerializedRecord::Array {
+            length,
+            properties: properties
+                .into_iter()
+                .map(|(key, value)| (key, replace_file_references(value, file_ranges)))
+                .collect(),
+        },
+        SerializedRecord::Object(properties) => SerializedRecord::Object(
+            properties
+                .into_iter()
+                .map(|(key, value)| (key, replace_file_references(value, file_ranges)))
+                .collect(),
+        ),
         SerializedRecord::Error {
             name,
             message,
             stack,
             cause,
-        } => {
-            let cause = match cause {
-                Some(cause) => Some(Box::new(replace_file_references(*cause, handles)?)),
-                None => None,
-            };
-            Ok(SerializedRecord::Error {
-                name,
-                message,
-                stack,
-                cause,
-            })
-        }
+        } => SerializedRecord::Error {
+            name,
+            message,
+            stack,
+            cause: cause.map(|cause| Box::new(replace_file_references(*cause, file_ranges))),
+        },
         SerializedRecord::PlatformObject {
             interface_name,
             fields,
-        } => {
-            let mut copied = HashMap::with_capacity(fields.len());
-            for (key, value) in fields {
-                copied.insert(key, replace_file_references(value, handles)?);
-            }
-            Ok(SerializedRecord::PlatformObject {
-                interface_name,
-                fields: copied,
-            })
-        }
-        other => Ok(other),
+        } => SerializedRecord::PlatformObject {
+            interface_name,
+            fields: fields
+                .into_iter()
+                .map(|(key, value)| (key, replace_file_references(value, file_ranges)))
+                .collect(),
+        },
+        other => other,
     }
 }
 
+pub(super) fn assemble_copy_record(
+    plan: CopyRecordPlan,
+    file_ranges: Vec<Vec<u8>>,
+) -> Result<SerializedRecord, FileSystemError> {
+    let mut file_ranges = file_ranges.into_iter();
+    let record = replace_file_references(plan.record, &mut file_ranges);
+    assert!(
+        file_ranges.next().is_none(),
+        "record file range result count matches the plan"
+    );
+    Ok(record)
+}
+
 impl FileSystemManager {
+    /// Reads the referenced bytes for the FileReaderSync read methods synchronously
+    /// over their reply channel.
+    pub(super) fn read_blob_sync(
+        &mut self,
+        storage_key: &str,
+        operation_id: u64,
+        content_process: Uuid,
+        request_storage_key: String,
+        blob: SerializedBlob,
+        reply: ipc::IpcSender<Result<SharedBytes, FileSystemError>>,
+    ) -> Option<ActiveOperation> {
+        let prepared = if !self.storage_key_is_authorized(content_process, &request_storage_key) {
+            Err(FileSystemError::new(
+                "SecurityError",
+                "the storage key is not authorized",
+            ))
+        } else {
+            self.require_storage_key(&request_storage_key)
+                .and_then(|()| {
+                    self.prepare_blob_segments(content_process, &request_storage_key, &blob)
+                })
+        };
+        match prepared {
+            Ok(plan) => {
+                if plan.file_specs.is_empty() {
+                    let bytes = assemble_blob_read(plan, Vec::new()).map(SharedBytes::from_vec);
+                    if let Err(send_error) = reply.send(bytes) {
+                        log::error!("failed to send file system blob sync reply: {send_error}");
+                    }
+                    return None;
+                }
+                let file_specs = plan.file_specs.clone();
+                self.submit_operation_io(
+                    storage_key,
+                    operation_id,
+                    FileSystemIoOperation::ReadReferencedFiles { specs: file_specs },
+                );
+                Some(ActiveOperation::ReadBlobSync { reply, plan })
+            }
+            Err(error) => {
+                if let Err(send_error) = reply.send(Err(error)) {
+                    log::error!("failed to send file system blob sync reply: {send_error}");
+                }
+                None
+            }
+        }
+    }
+
     fn collect_file_entries(
         &self,
         content_process: Uuid,
@@ -404,12 +470,13 @@ impl FileSystemManager {
         content_process: Uuid,
         storage_key: &str,
         blob: &SerializedBlob,
-    ) -> Result<Vec<BlobReadSegment>, FileSystemError> {
-        let mut segments = Vec::with_capacity(blob.byte_sequence.len());
+    ) -> Result<BlobReadPlan, FileSystemError> {
+        let mut parts = Vec::with_capacity(blob.byte_sequence.len());
+        let mut file_specs = Vec::new();
         for part in &blob.byte_sequence {
             match part {
                 SerializedBlobPart::Bytes(data) => {
-                    segments.push(BlobReadSegment::Bytes(data.clone()));
+                    parts.push(BlobReadPart::Bytes(data.clone()));
                 }
                 SerializedBlobPart::File {
                     snapshot_state,
@@ -423,11 +490,12 @@ impl FileSystemManager {
                         *offset,
                         *length,
                     )?;
-                    segments.push(BlobReadSegment::File(spec));
+                    parts.push(BlobReadPart::File);
+                    file_specs.push(spec);
                 }
             }
         }
-        Ok(segments)
+        Ok(BlobReadPlan { parts, file_specs })
     }
 
     pub(super) fn prepare_blob_fetch_segments(
@@ -435,7 +503,7 @@ impl FileSystemManager {
         content_process: Uuid,
         storage_key: &str,
         blob: &SerializedBlob,
-    ) -> Result<Vec<BlobReadSegment>, FileSystemError> {
+    ) -> Result<BlobReadPlan, FileSystemError> {
         if !self.storage_key_is_authorized(content_process, storage_key) {
             return Err(FileSystemError::new(
                 "SecurityError",
@@ -446,12 +514,12 @@ impl FileSystemManager {
         self.prepare_blob_segments(content_process, storage_key, blob)
     }
 
-    pub(super) fn prepare_copy_record_paths(
+    pub(super) fn prepare_copy_record(
         &self,
         content_process: Uuid,
         storage_key: &str,
-        record: &SerializedRecord,
-    ) -> Result<HashMap<u64, PathBuf>, FileSystemError> {
+        record: SerializedRecord,
+    ) -> Result<CopyRecordPlan, FileSystemError> {
         if !self.storage_key_is_authorized(content_process, storage_key) {
             return Err(FileSystemError::new(
                 "SecurityError",
@@ -460,7 +528,7 @@ impl FileSystemManager {
         }
         self.require_storage_key(storage_key)?;
         let mut entry_ids = HashSet::new();
-        self.collect_file_entries(content_process, storage_key, record, &mut entry_ids)?;
+        self.collect_file_entries(content_process, storage_key, &record, &mut entry_ids)?;
         if entry_ids.is_empty() {
             return Err(FileSystemError::new(
                 "UnknownError",
@@ -483,19 +551,8 @@ impl FileSystemManager {
             }
             paths.insert(*entry_id, self.entry_data_path(entry));
         }
-        Ok(paths)
+        let mut file_specs = Vec::new();
+        collect_record_file_specs(&record, &paths, &mut file_specs)?;
+        Ok(CopyRecordPlan { record, file_specs })
     }
-}
-
-pub(super) fn copy_record_files(
-    record: SerializedRecord,
-    paths: HashMap<u64, PathBuf>,
-) -> Result<SerializedRecord, FileSystemError> {
-    let mut handles = HashMap::new();
-    for (entry_id, path) in paths {
-        let file = fs::File::open(&path)
-            .map_err(|error| FileSystemError::new("NotReadableError", &error.to_string()))?;
-        handles.insert(entry_id, file);
-    }
-    replace_file_references(record, &mut handles)
 }

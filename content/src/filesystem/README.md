@@ -9,7 +9,11 @@ process, environment and storage key on every request, so an id from another
 process or realm is rejected and cannot address its state.
 
 `realm.rs` keeps per-realm pendings keyed by a call id: promise resolvers,
-Blob byte streams, and FileReader reads.  A `Command::FileSystemTask` queues
+Blob byte streams, and FileReader reads.  Each script method creates its
+promise with `create_file_system_promise`, builds its request from
+`file_system_realm_info`, and sends it through `dispatch_file_system_call`,
+which registers the promise on success or rejects it on a send error; promise
+creation stays separate from queuing the parallel steps.  A `Command::FileSystemTask` queues
 one `Task::RunFileSystem`; net never settles a promise except through that
 task.  A `StreamChunk` task appends one chunk to a Blob stream, Blob-bytes
 promise or FileReader read; a `StreamClose` task closes the stream or settles

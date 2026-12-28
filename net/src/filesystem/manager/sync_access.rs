@@ -2,14 +2,16 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use ipc::SharedBytes;
 use ipc_messages::content::EventLoopId;
 use ipc_messages::filesystem::{
-    FileSystemError, FileSystemHandleKind, FileSystemId, SignedLocator,
+    FileSystemError, FileSystemHandleKind, FileSystemId, FileSystemSyncReply, SignedLocator,
 };
 use uuid::Uuid;
 
+use super::io::FileSystemIoOperation;
 use super::persistence::now_ms;
-use super::{FileSystemManager, LOCK_OPEN, MAX_FILE_SIZE};
+use super::{ActiveOperation, FileSystemManager, LOCK_OPEN, MAX_FILE_SIZE};
 
 #[derive(Debug, Clone)]
 pub(super) struct AccessState {
@@ -83,6 +85,261 @@ pub(super) fn read_access_file(
 }
 
 impl FileSystemManager {
+    /// <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-read-buffer-filesystemreadwriteoptions-options>
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sync_access_read(
+        &mut self,
+        storage_key: &str,
+        operation_id: u64,
+        content_process: Uuid,
+        env: EventLoopId,
+        access_id: FileSystemId,
+        size: u64,
+        at: Option<u64>,
+        reply: ipc::IpcSender<FileSystemSyncReply>,
+    ) -> Option<ActiveOperation> {
+        self.trace_start(storage_key, env);
+        // Step 3: Let fileContents be this’s [[file]]’s binary data.
+        // Step 5: Let readStart be options["at"] if options["at"] exists; otherwise this’s file position cursor.
+        // Step 10: Let bytes be a byte sequence containing the bytes from readStart to readEnd of fileContents.
+        let prepared = self.prepare_sync_read(content_process, env, access_id, size, at);
+        match prepared {
+            Ok((path, cursor, size, at)) => {
+                self.submit_operation_io(
+                    storage_key,
+                    operation_id,
+                    FileSystemIoOperation::SyncAccessRead {
+                        path,
+                        cursor,
+                        size,
+                        at,
+                    },
+                );
+                Some(ActiveOperation::SyncAccessRead {
+                    env,
+                    reply,
+                    access_id,
+                })
+            }
+            Err(error) => {
+                self.trace_event(storage_key, "ReadSteps", vec![env.to_string()]);
+                if let Err(send_error) = reply.send(FileSystemSyncReply::Read(Err(error))) {
+                    log::error!("failed to send file system sync reply: {send_error}");
+                }
+                None
+            }
+        }
+    }
+
+    /// <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-write-buffer-filesystemreadwriteoptions-options>
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sync_access_write(
+        &mut self,
+        storage_key: &str,
+        operation_id: u64,
+        content_process: Uuid,
+        env: EventLoopId,
+        access_id: FileSystemId,
+        data: SharedBytes,
+        at: Option<u64>,
+        reply: ipc::IpcSender<FileSystemSyncReply>,
+    ) -> Option<ActiveOperation> {
+        self.trace_start(storage_key, env);
+        let data = data.into_vec();
+        let data_len = data.len();
+        // Step 2: Let writePosition be options["at"] if options["at"] exists; otherwise this’s file position cursor.
+        // Step 7: If writePosition is larger than oldSize, append writePosition − oldSize 0x00 (NUL) bytes to the end of fileContents.
+        // Step 13: Set this’s [[file]]’s binary data to the concatenation of head, the contents of buffer and tail.
+        let prepared = self.prepare_sync_write(content_process, env, access_id, &data, at);
+        match prepared {
+            Ok((path, write_position, cursor, new_version, new_last_modified)) => {
+                self.submit_operation_io(
+                    storage_key,
+                    operation_id,
+                    FileSystemIoOperation::SyncAccessWrite {
+                        path,
+                        write_position,
+                        data,
+                        data_len,
+                        cursor,
+                        new_version,
+                        new_last_modified,
+                    },
+                );
+                Some(ActiveOperation::SyncAccessWrite {
+                    env,
+                    reply,
+                    access_id,
+                    data_len,
+                    at,
+                })
+            }
+            Err(error) => {
+                self.trace_event(storage_key, "WriteSteps", vec![env.to_string()]);
+                if let Err(send_error) = reply.send(FileSystemSyncReply::Written(Err(error))) {
+                    log::error!("failed to send file system sync reply: {send_error}");
+                }
+                None
+            }
+        }
+    }
+
+    /// <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-truncate>
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sync_access_truncate(
+        &mut self,
+        storage_key: &str,
+        operation_id: u64,
+        content_process: Uuid,
+        env: EventLoopId,
+        access_id: FileSystemId,
+        new_size: u64,
+        reply: ipc::IpcSender<FileSystemSyncReply>,
+    ) -> Option<ActiveOperation> {
+        // Step 5.2: Set this’s [[file]]’s to a byte sequence formed by concatenating fileContents with a byte sequence containing newSize − oldSize 0x00 bytes.
+        // Step 6.1: Set this’s [[file]]’s to a byte sequence containing the first newSize bytes in fileContents.
+        let prepared = self.prepare_sync_truncate(content_process, env, access_id, new_size);
+        match prepared {
+            Ok((path, new_version, new_last_modified)) => {
+                self.submit_operation_io(
+                    storage_key,
+                    operation_id,
+                    FileSystemIoOperation::SyncAccessTruncate {
+                        path,
+                        new_size,
+                        new_version,
+                        new_last_modified,
+                    },
+                );
+                Some(ActiveOperation::SyncAccessTruncate {
+                    reply,
+                    access_id,
+                    new_size,
+                })
+            }
+            Err(error) => {
+                if let Err(send_error) = reply.send(FileSystemSyncReply::Truncated(Err(error))) {
+                    log::error!("failed to send file system sync reply: {send_error}");
+                }
+                None
+            }
+        }
+    }
+
+    /// <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-getsize>
+    pub(super) fn sync_access_get_size(
+        &mut self,
+        storage_key: &str,
+        operation_id: u64,
+        content_process: Uuid,
+        env: EventLoopId,
+        access_id: FileSystemId,
+        reply: ipc::IpcSender<FileSystemSyncReply>,
+    ) -> Option<ActiveOperation> {
+        // Step 2: Return this’s [[file]]’s binary data’s length.
+        let prepared = self.prepare_access_entry_path(content_process, env, access_id);
+        match prepared {
+            Ok(path) => {
+                self.submit_operation_io(
+                    storage_key,
+                    operation_id,
+                    FileSystemIoOperation::SyncAccessGetSize { path },
+                );
+                Some(ActiveOperation::SyncAccessGetSize { reply })
+            }
+            Err(error) => {
+                if let Err(send_error) = reply.send(FileSystemSyncReply::Size(Err(error))) {
+                    log::error!("failed to send file system sync reply: {send_error}");
+                }
+                None
+            }
+        }
+    }
+
+    /// <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-flush>
+    pub(super) fn sync_access_flush(
+        &mut self,
+        storage_key: &str,
+        operation_id: u64,
+        content_process: Uuid,
+        env: EventLoopId,
+        access_id: FileSystemId,
+        reply: ipc::IpcSender<FileSystemSyncReply>,
+    ) -> Option<ActiveOperation> {
+        // Step 2: Attempt to transfer all cached modifications of the file’s content to the file system’s underlying storage device.
+        let prepared = self.prepare_sync_flush(content_process, env, access_id);
+        match prepared {
+            Ok((path, root, storage_key_inner, table_bytes)) => {
+                self.submit_operation_io(
+                    storage_key,
+                    operation_id,
+                    FileSystemIoOperation::SyncAccessFlush {
+                        path,
+                        root,
+                        storage_key: storage_key_inner,
+                        table_bytes,
+                    },
+                );
+                Some(ActiveOperation::SyncAccessFlush { reply })
+            }
+            Err(error) => {
+                if let Err(send_error) = reply.send(FileSystemSyncReply::Flushed(Err(error))) {
+                    log::error!("failed to send file system sync reply: {send_error}");
+                }
+                None
+            }
+        }
+    }
+
+    /// <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-close>
+    pub(super) fn sync_access_close(
+        &mut self,
+        storage_key: &str,
+        operation_id: u64,
+        content_process: Uuid,
+        env: EventLoopId,
+        access_id: FileSystemId,
+        reply: ipc::IpcSender<FileSystemSyncReply>,
+    ) -> Option<ActiveOperation> {
+        self.trace_start(storage_key, env);
+        // Step 5.1: Release the lock on file.
+        // Step 5.2: Set lockReleased to true.
+        let prepared = self.prepare_sync_close(content_process, env, access_id);
+        match prepared {
+            Ok((state, path, root, table_bytes)) => {
+                let storage_key_inner = state.storage_key.clone();
+                self.submit_operation_io(
+                    storage_key,
+                    operation_id,
+                    FileSystemIoOperation::SyncAccessClose {
+                        path,
+                        root,
+                        storage_key: storage_key_inner,
+                        table_bytes,
+                    },
+                );
+                Some(ActiveOperation::SyncAccessClose {
+                    env,
+                    content_process,
+                    reply,
+                    access_id,
+                    state,
+                })
+            }
+            Err(error) => {
+                if let Ok(state) = self.access_owned(content_process, env, access_id) {
+                    self.finish_sync_close(access_id, state);
+                }
+                self.trace_event(storage_key, "CloseSteps", vec![env.to_string()]);
+                if let Err(send_error) = reply.send(FileSystemSyncReply::Closed(Err(error))) {
+                    log::error!("failed to send file system sync reply: {send_error}");
+                }
+                None
+            }
+        }
+    }
+
+    /// Prepares the file path, cursor and options for sync access read.
     pub(super) fn prepare_sync_read(
         &self,
         content_process: Uuid,
@@ -99,6 +356,7 @@ impl FileSystemManager {
         Ok((self.entry_data_path(entry), state.cursor, size, at))
     }
 
+    /// Prepares the file path, write position and version for sync access write.
     pub(super) fn prepare_sync_write(
         &self,
         content_process: Uuid,
@@ -137,6 +395,7 @@ impl FileSystemManager {
         ))
     }
 
+    /// Prepares the file path and version for sync access truncate.
     pub(super) fn prepare_sync_truncate(
         &self,
         content_process: Uuid,
@@ -166,6 +425,7 @@ impl FileSystemManager {
         Ok((path, new_version, new_last_modified))
     }
 
+    /// Prepares the file path and table bytes for sync access flush.
     pub(super) fn prepare_sync_flush(
         &self,
         content_process: Uuid,
@@ -183,6 +443,7 @@ impl FileSystemManager {
         Ok((path, self.root.clone(), state.storage_key, table_bytes))
     }
 
+    /// Prepares the access state, file path and table bytes for sync access close.
     pub(super) fn prepare_sync_close(
         &self,
         content_process: Uuid,
@@ -205,6 +466,7 @@ impl FileSystemManager {
         self.file_entry_lock_release(state.entry);
     }
 
+    /// Resolves the file path of an open sync access handle.
     pub(super) fn prepare_access_entry_path(
         &self,
         content_process: Uuid,

@@ -10,7 +10,8 @@ use js_engine::{Completion, EcmascriptHost, ExecutionContext, JsTypes};
 
 use crate::fileapi::{Blob, File};
 use crate::filesystem::realm::{
-    PromiseKind, file_system_realm_info, send_file_system_request, start_file_system_call,
+    PromiseKind, create_file_system_promise, dispatch_file_system_call, file_system_realm_info,
+    send_file_system_request,
 };
 use crate::js::Types;
 use crate::js::platform_objects::{
@@ -347,8 +348,10 @@ pub(crate) fn write_a_chunk(
     // (net/src/filesystem/manager.rs::write_chunk); the queued storage task's
     // settlement runs in content/src/filesystem/tasks.rs::handle_settle.
     // Step 4: Return p.
-    start_file_system_call(ec, PromiseKind::Value, |info, call| {
-        FileSystemRequest::WriteChunk {
+    let (promise, pending) = create_file_system_promise(ec, PromiseKind::Value)?;
+    let call = pending.call_id();
+    let request = match file_system_realm_info(ec)? {
+        Ok(info) => FileSystemRequest::WriteChunk {
             reply: info.reply.clone(),
             call,
             content_process: info.content_process,
@@ -356,8 +359,14 @@ pub(crate) fn write_a_chunk(
             storage_key: info.storage_key.clone(),
             stream_id,
             chunk: converted,
+        },
+        Err(error) => {
+            pending.reject_with_error(ec, &error)?;
+            return Ok(promise);
         }
-    })
+    };
+    dispatch_file_system_call(ec, pending, request)?;
+    Ok(promise)
 }
 
 /// <https://fs.spec.whatwg.org/#create-a-new-filesystemwritablefilestream> step 4.
@@ -377,16 +386,24 @@ pub(crate) fn close_algorithm(
         "CloseAlgorithm",
         vec![stream_id.to_string()],
     );
-    start_file_system_call(ec, PromiseKind::Value, |info, call| {
-        FileSystemRequest::CloseWritable {
+    let (promise, pending) = create_file_system_promise(ec, PromiseKind::Value)?;
+    let call = pending.call_id();
+    let request = match file_system_realm_info(ec)? {
+        Ok(info) => FileSystemRequest::CloseWritable {
             reply: info.reply.clone(),
             call,
             content_process: info.content_process,
             env: info.env,
             storage_key: info.storage_key.clone(),
             stream_id,
+        },
+        Err(error) => {
+            pending.reject_with_error(ec, &error)?;
+            return Ok(promise);
         }
-    })
+    };
+    dispatch_file_system_call(ec, pending, request)?;
+    Ok(promise)
 }
 
 /// <https://fs.spec.whatwg.org/#create-a-new-filesystemwritablefilestream> step 5.

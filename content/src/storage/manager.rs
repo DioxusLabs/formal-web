@@ -5,7 +5,9 @@ use ipc_messages::filesystem::FileSystemRequest;
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
-use crate::filesystem::realm::{PromiseKind, start_file_system_call};
+use crate::filesystem::realm::{
+    PromiseKind, create_file_system_promise, dispatch_file_system_call, file_system_realm_info,
+};
 use crate::js::Types;
 use crate::js::platform_objects::log_tla_event_with_environment;
 
@@ -39,14 +41,22 @@ impl StorageManager {
         // Step 8: Return a promise resolved with handle.
         // Note: formal-web lacks bottle maps, so the storage key alone identifies the directory; the root entry and locator are created in the network process on the file system queue, and the storage task resolves the promise with the handle.
         log_tla_event_with_environment(ec, "FileSystem", "StorageManagerGetDirectory", Vec::new());
-        start_file_system_call(ec, PromiseKind::Value, |info, call| {
-            FileSystemRequest::GetDirectory {
+        let (promise, pending) = create_file_system_promise(ec, PromiseKind::Value)?;
+        let call = pending.call_id();
+        let request = match file_system_realm_info(ec)? {
+            Ok(info) => FileSystemRequest::GetDirectory {
                 reply: info.reply.clone(),
                 call,
                 content_process: info.content_process,
                 env: info.env,
                 storage_key: info.storage_key.clone(),
+            },
+            Err(error) => {
+                pending.reject_with_error(ec, &error)?;
+                return Ok(promise);
             }
-        })
+        };
+        dispatch_file_system_call(ec, pending, request)?;
+        Ok(promise)
     }
 }
