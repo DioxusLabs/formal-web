@@ -379,9 +379,10 @@ action, and is deferred.
 
 `FileSystem.tla` models the script objects on the content side and the parallel
 state on net, joined by per-storage-key `fileSystemQueues` and per-environment
-task queues.  `StartFileSystemOperation` marks a key's queue head as dispatched
-to the worker pool without removing it; only the completion action for that
-head removes it and clears `activeOperations[key]`, so each key runs one
+task queues.  `StartFileSystemOperation` marks a key's queue head as started
+without removing it; the manager thread runs the state-machine transitions and
+dispatches only actual file I/O to the worker pool.  The completion action for
+that head removes it and clears `activeOperations[key]`, so each key runs one
 operation at a time while different keys can be in flight together.
 Each realm (window or dedicated worker) has its own file system environment id,
 which every `FileSystem` trace event carries as its first argument; the trace
@@ -397,9 +398,10 @@ Content traces script calls before sending their request to net (the script
 actions), traces `RunTask` when a `FileSystemTask` runs on the window or worker
 event loop, `ResumeWorker` after a synchronous reply returns, and `Unload`
 when a document or worker tears down before sending `ReleaseEnvironment`.  Net
-traces `StartFileSystemOperation` when a storage key's queue head is
-dispatched to the file system worker pool, each queue step when its worker
-completes and the head is removed, one `ReadChunk` per streamed chunk and one
+traces `StartFileSystemOperation` when a storage key's queue head starts, each
+queue step when the head completes (on the manager thread for operations with
+no disk work, after the worker returns for disk work), one `ReadChunk` per
+streamed chunk and one
 for the loop close before sending its task, `CancelStream` when an active read
 is cancelled, and `ReleaseEnvironment` when the environment release marker
 runs.  `ReadChunk` carries the referenced entry's lock state, and the trace
@@ -434,6 +436,11 @@ close.
 
 ### Spec file style
 
+- The spec anchor URLs and `Step N:` comments in the `.tla` files are checked
+  by the web-standards skill's `spec.mjs verify`: a quoted phrase is matched as
+  a fragment of the rendered step, and a step comment that names another
+  algorithm uses `Step N of <url#anchor>:`.  See
+  `.agents/skills/web-standards/SKILL.md` for the verify command.
 - The `.tla` model files carry **no prose**: at most a one-line comment stating the
   reason the spec exists. The model's definitions, action names, and invariants
   are the documentation — explanatory paragraphs about the modeled system live in

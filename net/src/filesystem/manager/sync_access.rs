@@ -106,7 +106,6 @@ impl FileSystemManager {
         access_id: FileSystemId,
         data: &[u8],
         at: Option<u64>,
-        _storage_key: &str,
     ) -> Result<SyncWritePreparation, FileSystemError> {
         let state = self.access_owned(content_process, env, access_id)?;
         let entry = self
@@ -144,7 +143,6 @@ impl FileSystemManager {
         env: EventLoopId,
         access_id: FileSystemId,
         new_size: u64,
-        _storage_key: &str,
     ) -> Result<SyncTruncatePreparation, FileSystemError> {
         let state = self.access_owned(content_process, env, access_id)?;
         let entry = self

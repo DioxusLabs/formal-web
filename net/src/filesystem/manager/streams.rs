@@ -12,10 +12,7 @@ use uuid::Uuid;
 
 use super::blob_reads::{FileReadSpec, open_reference_file};
 use super::locks::lock_state_name;
-use super::{
-    FileSystemEffect, FileSystemJob, FileSystemJobRun, FileSystemManager, LOCK_OPEN, LOCK_SHARED,
-    STREAM_CHUNK_SIZE,
-};
+use super::{FileSystemJobTarget, FileSystemManager, LOCK_OPEN, LOCK_SHARED, STREAM_CHUNK_SIZE};
 
 pub(super) struct PreparedStream {
     segments: Vec<PreparedStreamSegment>,
@@ -348,28 +345,11 @@ impl FileSystemManager {
         if !state.active {
             return;
         }
-        let key = state.storage_key.clone();
         let parts = Self::stream_chunk_parts(state);
         match parts {
             Ok(parts) if !parts.is_empty() => {
-                let panic_effect: FileSystemEffect = Box::new(move |manager| {
-                    manager.fail_stream_read(
-                        stream_id,
-                        FileSystemError::new(
-                            "UnknownError",
-                            "the file system stream read worker panicked",
-                        ),
-                    );
-                });
-                let run: FileSystemJobRun = Box::new(move || {
-                    let result = read_stream_parts(parts);
-                    Box::new(move |manager| manager.complete_stream_chunk(stream_id, result))
-                });
-                self.pool.submit(FileSystemJob {
-                    storage_key: key,
-                    operation_id: None,
-                    run,
-                    panic_effect,
+                self.submit_io(FileSystemJobTarget::StreamChunk { stream_id }, move || {
+                    read_stream_parts(parts)
                 });
             }
             Ok(_) => self.close_stream_read(stream_id),
@@ -377,7 +357,7 @@ impl FileSystemManager {
         }
     }
 
-    fn complete_stream_chunk(
+    pub(super) fn complete_stream_chunk(
         &mut self,
         stream_id: FileSystemId,
         result: Result<Vec<u8>, FileSystemError>,

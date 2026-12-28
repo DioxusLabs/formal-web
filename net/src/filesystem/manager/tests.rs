@@ -3,17 +3,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 
-use crossbeam_channel::unbounded;
+use crossbeam_channel::{Receiver, unbounded};
 use ipc::SharedBytes;
 use ipc_messages::content::{Command, DocumentId, EventLoopId};
 use ipc_messages::filesystem::{
-    FileSystemHandleKind, FileSystemId, FileSystemReplyTarget, FileSystemTask,
+    FileSystemHandleKind, FileSystemId, FileSystemReplyTarget, FileSystemRequest, FileSystemTask,
     FileSystemWriteChunk, FileSystemWriteData,
 };
 use uuid::Uuid;
 
 use super::persistence::{load_storage_key_on_disk, storage_key_directory, write_storage_table};
-use super::{Entry, FileSystemManager, LOCK_OPEN, LOCK_SHARED, WritableState};
+use super::{
+    Entry, FileSystemCompletion, FileSystemManager, LOCK_OPEN, LOCK_SHARED, WritableState,
+};
 
 struct TempRoot(PathBuf);
 
@@ -38,9 +40,15 @@ impl Drop for TempRoot {
     }
 }
 
+fn new_manager_with_completion(root: &Path) -> (FileSystemManager, Receiver<FileSystemCompletion>) {
+    let (completion_sender, completion_receiver) = unbounded();
+    let manager =
+        FileSystemManager::new(root.to_path_buf(), [7u8; 32], [9u8; 32], completion_sender);
+    (manager, completion_receiver)
+}
+
 fn new_manager(root: &Path) -> FileSystemManager {
-    let (completion_sender, _completion_receiver) = unbounded();
-    FileSystemManager::new(root.to_path_buf(), [7u8; 32], [9u8; 32], completion_sender)
+    new_manager_with_completion(root).0
 }
 
 fn insert_locked_file(manager: &mut FileSystemManager, storage_key: &str, entry_id: u64) {
@@ -99,21 +107,18 @@ fn foreign_write_chunk_leaves_stream_untouched() {
         document_id: DocumentId::new(),
     };
     let attacker_call = FileSystemId::new(attacker, 1);
-    let run = manager.prepare_write_chunk(
-        storage_key.clone(),
-        attacker,
-        attacker_env,
-        storage_key.clone(),
-        owner_stream_id,
-        FileSystemWriteChunk::Write {
+    manager.enqueue_request(FileSystemRequest::WriteChunk {
+        reply,
+        call: attacker_call,
+        content_process: attacker,
+        env: attacker_env,
+        storage_key: storage_key.clone(),
+        stream_id: owner_stream_id,
+        chunk: FileSystemWriteChunk::Write {
             data: FileSystemWriteData::Bytes(SharedBytes::from_vec(b"attacker bytes".to_vec())),
             position: None,
         },
-        reply,
-        attacker_call,
-    );
-    let effect = run();
-    effect(&mut manager);
+    });
 
     assert_eq!(
         fs::read(&swap_path).expect("swap file remains readable"),
@@ -194,7 +199,7 @@ fn table_write_failure_is_reported() {
 fn write_chunk_owned_error_still_drops_owned_stream() {
     let temp = TempRoot::new("owned-write-error");
     let root = temp.path();
-    let mut manager = new_manager(root);
+    let (mut manager, completion_receiver) = new_manager_with_completion(root);
     let storage_key = String::from("https://example.com");
     manager.storage_keys.insert(storage_key.clone(), 1);
     insert_locked_file(&mut manager, &storage_key, 2);
@@ -226,20 +231,21 @@ fn write_chunk_owned_error_still_drops_owned_stream() {
         document_id: DocumentId::new(),
     };
     let call = FileSystemId::new(owner, 2);
-    let run = manager.prepare_write_chunk(
-        storage_key.clone(),
-        owner,
-        owner_env,
-        storage_key.clone(),
-        owner_stream_id,
-        FileSystemWriteChunk::Truncate {
-            size: super::MAX_FILE_SIZE + 1,
-        },
+    manager.enqueue_request(FileSystemRequest::WriteChunk {
         reply,
         call,
-    );
-    let effect = run();
-    effect(&mut manager);
+        content_process: owner,
+        env: owner_env,
+        storage_key: storage_key.clone(),
+        stream_id: owner_stream_id,
+        chunk: FileSystemWriteChunk::Truncate {
+            size: super::MAX_FILE_SIZE + 1,
+        },
+    });
+    let completion = completion_receiver
+        .recv()
+        .expect("worker completion arrives");
+    manager.handle_completion(completion);
 
     assert!(!swap_path.exists());
     assert!(!manager.writables.contains_key(&owner_stream_id));

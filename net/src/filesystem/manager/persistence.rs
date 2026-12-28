@@ -4,7 +4,6 @@ use std::io::{self, ErrorKind, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{Entry, FileSystemJobRun, FileSystemManager, LOCK_OPEN};
+use super::{Entry, FileSystemManager, LOCK_OPEN};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct PersistedEntry {
@@ -415,35 +414,29 @@ impl FileSystemManager {
         })
     }
 
-    pub(super) fn prepare_load_storage_key(&mut self, storage_key: String) -> FileSystemJobRun {
-        let root = self.root.clone();
-        let next_entry_id = Arc::clone(&self.next_entry_id);
-        let next_entry_id_lock = Arc::clone(&self.next_entry_id_lock);
-        let key = storage_key.clone();
-        Box::new(move || {
-            let result = load_storage_key_on_disk(&root, &key, &next_entry_id, &next_entry_id_lock);
-            Box::new(move |manager| {
-                manager.loading_storage_keys.remove(&storage_key);
-                match result {
-                    Ok(loaded) => {
-                        for entry in loaded.entries {
-                            manager.insert_entry_indexes(&entry);
-                            manager.entries.insert(entry.id, entry);
-                        }
-                        manager
-                            .next_entry_id
-                            .fetch_max(loaded.next_entry_id, Ordering::SeqCst);
-                        manager.storage_keys.insert(storage_key, loaded.root_id);
-                    }
-                    Err(error) => {
-                        log::error!(
-                            "failed to initialize file system storage key {storage_key}: {}",
-                            error.message
-                        );
-                        manager.storage_key_errors.insert(storage_key, error);
-                    }
+    pub(super) fn finish_load_storage_key(
+        &mut self,
+        storage_key: String,
+        result: Result<LoadedStorageKey, FileSystemError>,
+    ) {
+        self.loading_storage_keys.remove(&storage_key);
+        match result {
+            Ok(loaded) => {
+                for entry in loaded.entries {
+                    self.insert_entry_indexes(&entry);
+                    self.entries.insert(entry.id, entry);
                 }
-            })
-        })
+                self.next_entry_id
+                    .fetch_max(loaded.next_entry_id, Ordering::SeqCst);
+                self.storage_keys.insert(storage_key, loaded.root_id);
+            }
+            Err(error) => {
+                log::error!(
+                    "failed to initialize file system storage key {storage_key}: {}",
+                    error.message
+                );
+                self.storage_key_errors.insert(storage_key, error);
+            }
+        }
     }
 }

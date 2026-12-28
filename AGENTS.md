@@ -812,12 +812,13 @@ At the end of each task, run the following steps **in order**:
      a single sentence instead of numbered steps (a getter, a setter, a
      "To …" algorithm) carries that sentence verbatim in the body, without a
      step number.
-   - Run the annotation check on every changed `.rs` file — it validates
-     anchors, step comments and prose-definition wording in the lines the
-     change adds:
+   - Run the annotation check on every changed `.rs` and `.tla` file — it
+     validates anchors, step comments and prose-definition wording in the
+     lines the change adds, including the spec URLs and step comments in TLA+
+     modules:
 
      ```bash
-     node .agents/skills/web-standards/scripts/spec.mjs verify --changed --base <rev> <changed .rs files>
+     node .agents/skills/web-standards/scripts/spec.mjs verify --changed --base <rev> <changed .rs and .tla files>
      ```
 
      `--base` is the revision the change is measured against (`HEAD` for

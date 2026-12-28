@@ -3,17 +3,13 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
-use ipc_messages::content::FetchResponse;
 use ipc_messages::filesystem::{
     FileReference, FileSystemError, FileSystemHandleKind, SerializedBlob, SerializedBlobPart,
 };
 use ipc_messages::safe_passing_of_structured_data::SerializedRecord;
 use uuid::Uuid;
 
-use super::{
-    BlobFetchRequest, CopyRecordRequest, FileSystemJobRun, FileSystemManager, LOCK_OPEN,
-    LOCK_SHARED, MAX_FILE_SIZE, STREAM_CHUNK_SIZE,
-};
+use super::{FileSystemManager, LOCK_OPEN, LOCK_SHARED, MAX_FILE_SIZE, STREAM_CHUNK_SIZE};
 
 #[derive(Clone)]
 pub(super) struct FileReadSpec {
@@ -434,113 +430,72 @@ impl FileSystemManager {
         Ok(segments)
     }
 
-    pub(super) fn prepare_blob_fetch(
-        &mut self,
+    pub(super) fn prepare_blob_fetch_segments(
+        &self,
+        content_process: Uuid,
         storage_key: &str,
-        request: BlobFetchRequest,
-    ) -> FileSystemJobRun {
-        let BlobFetchRequest {
-            request_id,
-            content_process,
-            storage_key: _,
-            blob,
-            final_url,
-            content_type,
-            reply,
-        } = request;
-        let prepared = if !self.storage_key_is_authorized(content_process, storage_key) {
-            Err(FileSystemError::new(
+        blob: &SerializedBlob,
+    ) -> Result<Vec<BlobReadSegment>, FileSystemError> {
+        if !self.storage_key_is_authorized(content_process, storage_key) {
+            return Err(FileSystemError::new(
                 "SecurityError",
                 "the storage key is not authorized",
-            ))
-        } else {
-            self.require_storage_key(storage_key)
-                .and_then(|()| self.prepare_blob_segments(content_process, storage_key, &blob))
-        };
-        Box::new(move || {
-            let result = prepared
-                .and_then(read_blob_segments)
-                .map(|body| FetchResponse {
-                    final_url,
-                    status: 200,
-                    content_type,
-                    body,
-                })
-                .map_err(|error| format_file_system_error(&error));
-            Box::new(move |_manager| {
-                if let Err(error) = reply.send((request_id, result)) {
-                    log::error!("failed to send blob fetch response to net: {error}");
-                }
-            })
-        })
+            ));
+        }
+        self.require_storage_key(storage_key)?;
+        self.prepare_blob_segments(content_process, storage_key, blob)
     }
 
-    pub(super) fn prepare_copy_record(
-        &mut self,
+    pub(super) fn prepare_copy_record_paths(
+        &self,
+        content_process: Uuid,
         storage_key: &str,
-        request: CopyRecordRequest,
-    ) -> FileSystemJobRun {
-        let CopyRecordRequest {
-            content_process,
-            copy_id,
-            record,
-            reply,
-        } = request;
-        let key = storage_key.to_owned();
-        let prepared = (|| -> Result<HashMap<u64, PathBuf>, FileSystemError> {
-            if !self.storage_key_is_authorized(content_process, storage_key) {
+        record: &SerializedRecord,
+    ) -> Result<HashMap<u64, PathBuf>, FileSystemError> {
+        if !self.storage_key_is_authorized(content_process, storage_key) {
+            return Err(FileSystemError::new(
+                "SecurityError",
+                "the storage key is not authorized",
+            ));
+        }
+        self.require_storage_key(storage_key)?;
+        let mut entry_ids = HashSet::new();
+        self.collect_file_entries(content_process, storage_key, record, &mut entry_ids)?;
+        if entry_ids.is_empty() {
+            return Err(FileSystemError::new(
+                "UnknownError",
+                "the copy request holds no file reference",
+            ));
+        }
+        let mut sorted_entries: Vec<u64> = entry_ids.into_iter().collect();
+        sorted_entries.sort_unstable();
+        let mut paths = HashMap::new();
+        for entry_id in &sorted_entries {
+            let entry = self
+                .entries
+                .get(entry_id)
+                .ok_or_else(|| FileSystemError::new("NotReadableError", "the file was removed"))?;
+            if !matches!(entry.lock, LOCK_OPEN | LOCK_SHARED) {
                 return Err(FileSystemError::new(
-                    "SecurityError",
-                    "the storage key is not authorized",
+                    "NotReadableError",
+                    "the file is locked",
                 ));
             }
-            self.require_storage_key(storage_key)?;
-            let mut entry_ids = HashSet::new();
-            self.collect_file_entries(content_process, storage_key, &record, &mut entry_ids)?;
-            if entry_ids.is_empty() {
-                return Err(FileSystemError::new(
-                    "UnknownError",
-                    "the copy request holds no file reference",
-                ));
-            }
-            let mut sorted_entries: Vec<u64> = entry_ids.into_iter().collect();
-            sorted_entries.sort_unstable();
-            let mut paths = HashMap::new();
-            for entry_id in &sorted_entries {
-                let entry = self.entries.get(entry_id).ok_or_else(|| {
-                    FileSystemError::new("NotReadableError", "the file was removed")
-                })?;
-                if !matches!(entry.lock, LOCK_OPEN | LOCK_SHARED) {
-                    return Err(FileSystemError::new(
-                        "NotReadableError",
-                        "the file is locked",
-                    ));
-                }
-                paths.insert(*entry_id, self.entry_data_path(entry));
-            }
-            Ok(paths)
-        })();
-        Box::new(move || {
-            let result = prepared.and_then(|paths| {
-                let mut handles = HashMap::new();
-                for (entry_id, path) in paths {
-                    let file = fs::File::open(&path).map_err(|error| {
-                        FileSystemError::new("NotReadableError", &error.to_string())
-                    })?;
-                    handles.insert(entry_id, file);
-                }
-                replace_file_references(record, &mut handles)
-            });
-            Box::new(move |manager| {
-                if let Err(error) = reply.send((copy_id, result)) {
-                    log::error!(
-                        "failed to send file system copy reply for process {} storage key {}: {error:?}",
-                        content_process,
-                        key
-                    );
-                }
-                let _ = manager;
-            })
-        })
+            paths.insert(*entry_id, self.entry_data_path(entry));
+        }
+        Ok(paths)
     }
+}
+
+pub(super) fn copy_record_files(
+    record: SerializedRecord,
+    paths: HashMap<u64, PathBuf>,
+) -> Result<SerializedRecord, FileSystemError> {
+    let mut handles = HashMap::new();
+    for (entry_id, path) in paths {
+        let file = fs::File::open(&path)
+            .map_err(|error| FileSystemError::new("NotReadableError", &error.to_string()))?;
+        handles.insert(entry_id, file);
+    }
+    replace_file_references(record, &mut handles)
 }

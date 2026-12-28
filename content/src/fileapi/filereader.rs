@@ -120,8 +120,7 @@ impl FileReader {
         if let Some(bytes) = blob.memory_bytes() {
             // Note: An all-in-memory blob's bytes are already available, so
             // steps 5-9 are skipped; the loop's event tasks (loadstart,
-            // progress, load and loadend) run on the file reading task source
-            // without the Start task the network blob path no longer needs.
+            // progress, load and loadend) run on the file reading task source.
             return self.schedule_local_result(generation, operation, type_, Ok(bytes), ec);
         }
         // Step 5: Let stream be the result of calling get stream on blob.

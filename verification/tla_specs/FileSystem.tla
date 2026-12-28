@@ -521,9 +521,8 @@ FileSystemFileHandleGetFile(env, h) ==
              !.call = NextPromise, !.locator = fsFileHandles[h].locator])
     /\ UNCHANGED << ScriptUnchanged, fsWritables, paused, syncCount, Untouched >>
 
-\* https://w3c.github.io/FileAPI/#blob-get-stream, called by stream(), text(), arrayBuffer(), bytes() and
-\* FileReader.
-\*   https://w3c.github.io/FileAPI/#stream-method-algo
+\* https://w3c.github.io/FileAPI/#blob-get-stream, called by stream(), text(), arrayBuffer(), bytes()
+\* and FileReader.
 BlobGetStream(env, f, s) ==
     /\ CanRun(env) /\ blobFiles[f].used /\ blobFiles[f].env = env
     \* A fresh stream. Ids are used in order.
@@ -908,7 +907,7 @@ ReadChunk(s) ==
     LET r == reads[s]
         entry == entries[r.entry]
         \* Step 3.1.1: "Let bytes be" a chunk, or failure. Failure here means that the
-        \* lock could not be taken or the snapshot state no longer matches.
+        \* lock could not be taken or the snapshot state does not match.
         matches == ~r.failed /\ entry.present /\ entry.version = r.version
         more == matches /\ r.position < Len(entry.data)
         release == r.held /\ ~more

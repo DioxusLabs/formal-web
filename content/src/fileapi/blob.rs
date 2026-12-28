@@ -562,7 +562,7 @@ pub(crate) fn start_get_stream(
 ) -> Completion<Result<(), FileSystemError>, Types> {
     // Step 3: Run the following steps in parallel:
     // Note: This sends the request that starts step 3 in the network process
-    // (net/src/filesystem/manager.rs::prepare_stream); net reads the blob in
+    // (net/src/filesystem/manager/streams.rs::prepare_stream); net reads the blob in
     // bounded chunks and sends each chunk and the close as queued tasks.
     let info = match file_system_realm_info(ec)? {
         Ok(info) => info,

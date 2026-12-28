@@ -1304,7 +1304,7 @@ FinishDeletingADatabase(open) ==
 \* The user agent closes a connection with the forced flag.
 \* Step 1: "Set connection's close pending flag to true."
 \* Step 2: "If the forced flag is true, then for each transaction created
-\* using connection run abort a transaction with transaction and a newly
+\* using connection run abort a transaction with transaction and newly
 \* created AbortError DOMException."
 ForceCloseADatabaseConnection(conn) ==
     /\ IsOpen(conn) /\ ~connections[conn].forced
@@ -1573,12 +1573,12 @@ FireUpgradeNeededEvent(env, task) ==
 \* to fire an error event do not apply. The event is dispatched as is.
 \* https://w3c.github.io/IndexedDB/#dom-idbfactory-open step 5.3 and
 \* https://w3c.github.io/IndexedDB/#dom-idbfactory-deletedatabase step 4.3:
-\* "If result is an error, then: Set request's result to undefined. Set
-\* request's error to result. Set request's done flag to true. Fire an event
-\* named error at request ..." "Otherwise: Set request's result to result.
-\* Set request's done flag to true. Fire an event named success at request."
-\* The blocked event is the version change event of step 10.4 of "open a
-\* database connection". The request stays pending.
+\* "Queue a database task to run these steps:" On error, open sets result to
+\* undefined and error to result, delete sets error to result; both set done to
+\* true and fire error. Otherwise, open sets result to result, delete sets
+\* result to undefined, both set done to true and fire success (a version
+\* change event for delete). The blocked event is the version change event of
+\* step 10.4 of "open a database connection". The request stays pending.
 FireEventAtOpenRequest(env, task) ==
     LET open == task.id
         outcome == CASE task.type = "open_success" -> "connection"
@@ -1644,7 +1644,7 @@ RequestTaskSteps(env, task) ==
             /\ idbRequests' = [idbRequests EXCEPT ![req] =
                   IF task.succeeded THEN Succeeded(tx)
                   ELSE Failed(tx, "OperationError")]
-            \* Step 7: "Dispatch event at request ..."
+            \* Step 7 of <https://w3c.github.io/IndexedDB/#fire-a-success-event>: "Dispatch event at request ..."
             /\ DispatchEvent(env, task)
        ELSE /\ BecomeEventLoopState(WithoutHead(env))
             /\ NoDispatch

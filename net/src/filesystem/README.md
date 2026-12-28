@@ -1,11 +1,12 @@
 # net/src/filesystem — File System queue
 
 Runs the parallel state of <https://fs.spec.whatwg.org/> on one manager thread
-(`manager.rs`).  The manager keeps one file system queue per storage key: a
-request stays at the head of its key's queue while its disk work runs on the
-file system's own worker pool instance, and the next request for that key is
-dispatched only when the worker completion arrives.  Different storage keys
-have independent queues and can run their disk work in parallel.  Entries are
+(`manager.rs`).  The manager keeps one file system queue per storage key and
+runs every operation's state-machine transitions on its own thread; the
+worker pool executes only actual file I/O.  A request stays at the head of its
+key's queue until its disk work returns, and operations that need no disk work
+complete synchronously on the manager thread.  Different storage keys have
+independent queues and can run their disk work in parallel.  Entries are
 addressed by a net-signed locator (kind, root, path) and by a signed file
 reference (entry id, version).
 
@@ -83,8 +84,8 @@ copied or cloned.
   64 MiB.
 - Directory iteration snapshots the children when an iterator is first used,
   so entries created later during the same iteration are not visited.
-- A blob fetch holds no entry locks: `prepare_blob_fetch` validates each file
-  reference and resolves its path, then the pool job opens and reads that path
+- A blob fetch holds no entry locks: `prepare_blob_fetch_segments` validates
+  each file reference and resolves its path, then the pool job opens and reads that path
   without taking a shared entry lock, registering a read, or rechecking the
   snapshot version.  A concurrent removal, closing writable or in-place sync
   access write can therefore change or remove the bytes mid-fetch, and
