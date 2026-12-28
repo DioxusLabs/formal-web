@@ -1131,6 +1131,7 @@ fn file_system_event_carries_storage_key(event: &str) -> bool {
             | "GetFileSteps"
             | "GetStreamSteps"
             | "ReadChunk"
+            | "CancelStream"
             | "ReleaseEnvironment"
     )
 }
@@ -1418,7 +1419,11 @@ fn render_file_system_trace_event(event: &TraceEvent, state: &FileSystemTraceSta
             key_arg(),
         ],
         "CloseAlgorithmSteps" => vec![environment(), boolean(1), key_arg()],
-        "ReadChunk" => vec![environment(), mapped_or_zero(&state.read_stream_ids, 1)],
+        "ReadChunk" => vec![
+            environment(),
+            mapped_or_zero(&state.read_stream_ids, 1),
+            text(2),
+        ],
         _ => args
             .iter()
             .map(|argument| FileSystemTraceArg::String(argument.clone()))

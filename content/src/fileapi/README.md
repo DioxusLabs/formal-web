@@ -10,9 +10,11 @@ when the entry is gone or its version changed.
 
 `Blob.stream()` creates a byte `ReadableStream`; memory-only blobs enqueue
 their bytes locally, while referenced blobs register the stream id in
-`filesystem/realm.rs` and net reads the whole byte sequence in one go and
-delivers it as one `FileSystemTask::StreamChunk` task.  Net holds a shared
-lock on each file entry it reads for the duration of the read.  `text()`/
+`filesystem/realm.rs` and net reads the byte sequence in bounded chunks,
+delivering each as a `FileSystemTask::StreamChunk` task and then closing the
+stream with `FileSystemTask::StreamClose`.  Net holds a shared lock on each
+file entry it reads for the duration of the read, released at the last chunk,
+on error, on cancellation, or when the environment is released.  `text()`/
 `arrayBuffer()`/`bytes()` read a memory blob directly and a referenced blob
 through one get stream request; `FileReader` queues each event as a file reading task for both a memory blob
 and a referenced blob (the net task delivers the bytes, then the event tasks

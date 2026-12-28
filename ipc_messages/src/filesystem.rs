@@ -82,6 +82,28 @@ pub struct FileReference {
     pub signature: Vec<u8>,
 }
 
+/// An id for a file system parallel-state record.  The scope is a UUID that
+/// belongs to the content process or realm that owns the record, and the
+/// local id is sequential within that scope, so ids from independent
+/// processes cannot collide or be guessed across the boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FileSystemId {
+    pub scope: Uuid,
+    pub local: u64,
+}
+
+impl FileSystemId {
+    pub fn new(scope: Uuid, local: u64) -> Self {
+        Self { scope, local }
+    }
+}
+
+impl std::fmt::Display for FileSystemId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}:{}", self.scope, self.local)
+    }
+}
+
 /// One part of a Blob's byte sequence: bytes held by content, or a range of a
 /// file reference whose bytes stay in net.  The `Bytes` payload stays inline
 /// because a `SerializedBlob` can be part of a `SerializedRecord` that net
@@ -165,10 +187,10 @@ pub enum FileSystemTaskValue {
         type_: String,
     },
     WritableStream {
-        stream_id: u64,
+        stream_id: FileSystemId,
     },
     SyncAccessHandle {
-        access_id: u64,
+        access_id: FileSystemId,
     },
     Resolve(Option<Vec<String>>),
     Bytes(SharedBytes),
@@ -183,15 +205,18 @@ pub enum FileSystemTaskValue {
 pub enum FileSystemTask {
     /// Resolves or rejects the promise identified by `call`.
     Settle {
-        call: u64,
+        call: FileSystemId,
         result: Result<FileSystemTaskValue, FileSystemError>,
     },
 
     /// The byte sequence read for a Blob stream or FileReader read.
     StreamChunk {
-        stream_id: u64,
+        stream_id: FileSystemId,
         result: Result<SharedBytes, FileSystemError>,
     },
+
+    /// The byte sequence read has ended; close the stream or settle its reader.
+    StreamClose { stream_id: FileSystemId },
 }
 
 /// The result handed to a paused worker's synchronous call.
@@ -212,7 +237,7 @@ pub enum FileSystemRequest {
     /// Carries <https://fs.spec.whatwg.org/#dom-storagemanager-getdirectory> to the file system queue.
     GetDirectory {
         reply: FileSystemReplyTarget,
-        call: u64,
+        call: FileSystemId,
         content_process: Uuid,
         env: EventLoopId,
         storage_key: String,
@@ -220,7 +245,7 @@ pub enum FileSystemRequest {
     /// Carries <https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-getfilehandle> step 5 to the file system queue.
     GetFileHandle {
         reply: FileSystemReplyTarget,
-        call: u64,
+        call: FileSystemId,
         content_process: Uuid,
         env: EventLoopId,
         storage_key: String,
@@ -231,7 +256,7 @@ pub enum FileSystemRequest {
     /// Carries <https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-getdirectoryhandle> step 5 to the file system queue.
     GetDirectoryHandle {
         reply: FileSystemReplyTarget,
-        call: u64,
+        call: FileSystemId,
         content_process: Uuid,
         env: EventLoopId,
         storage_key: String,
@@ -242,7 +267,7 @@ pub enum FileSystemRequest {
     /// Carries <https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-removeentry> step 4 to the file system queue.
     RemoveEntry {
         reply: FileSystemReplyTarget,
-        call: u64,
+        call: FileSystemId,
         content_process: Uuid,
         env: EventLoopId,
         storage_key: String,
@@ -253,7 +278,7 @@ pub enum FileSystemRequest {
     /// Carries <https://fs.spec.whatwg.org/#locator-resolve> step 2 to the file system queue.
     ResolveEntry {
         reply: FileSystemReplyTarget,
-        call: u64,
+        call: FileSystemId,
         content_process: Uuid,
         env: EventLoopId,
         storage_key: String,
@@ -263,7 +288,7 @@ pub enum FileSystemRequest {
     /// Carries <https://fs.spec.whatwg.org/#dom-filesystemhandle-issameentry> steps 3.1-3.2 to the file system queue.
     IsSameEntry {
         reply: FileSystemReplyTarget,
-        call: u64,
+        call: FileSystemId,
         content_process: Uuid,
         env: EventLoopId,
         storage_key: String,
@@ -273,17 +298,17 @@ pub enum FileSystemRequest {
     /// Carries <https://fs.spec.whatwg.org/#ref-for-dfn-get-the-next-iteration-result> step 2 to the file system queue.
     IterateEntry {
         reply: FileSystemReplyTarget,
-        call: u64,
+        call: FileSystemId,
         content_process: Uuid,
         env: EventLoopId,
         storage_key: String,
         locator: SignedLocator,
-        iterator_id: u64,
+        iterator_id: FileSystemId,
     },
     /// Carries <https://fs.spec.whatwg.org/#dom-filesystemfilehandle-getfile> step 4 to the file system queue.
     GetFile {
         reply: FileSystemReplyTarget,
-        call: u64,
+        call: FileSystemId,
         content_process: Uuid,
         env: EventLoopId,
         storage_key: String,
@@ -292,7 +317,7 @@ pub enum FileSystemRequest {
     /// Carries <https://fs.spec.whatwg.org/#dom-filesystemfilehandle-createwritable> step 5 to the file system queue.
     CreateWritable {
         reply: FileSystemReplyTarget,
-        call: u64,
+        call: FileSystemId,
         content_process: Uuid,
         env: EventLoopId,
         storage_key: String,
@@ -302,32 +327,32 @@ pub enum FileSystemRequest {
     /// Carries <https://fs.spec.whatwg.org/#write-a-chunk> steps 3.1-3.2 to the file system queue.
     WriteChunk {
         reply: FileSystemReplyTarget,
-        call: u64,
+        call: FileSystemId,
         content_process: Uuid,
         env: EventLoopId,
         storage_key: String,
-        stream_id: u64,
+        stream_id: FileSystemId,
         chunk: FileSystemWriteChunk,
     },
     /// Carries <https://fs.spec.whatwg.org/#create-a-new-filesystemwritablefilestream> step 4 to the file system queue.
     CloseWritable {
         reply: FileSystemReplyTarget,
-        call: u64,
+        call: FileSystemId,
         content_process: Uuid,
         env: EventLoopId,
         storage_key: String,
-        stream_id: u64,
+        stream_id: FileSystemId,
     },
     /// Carries <https://fs.spec.whatwg.org/#create-a-new-filesystemwritablefilestream> step 5 to the file system queue.
     AbortWritable {
         content_process: Uuid,
         env: EventLoopId,
-        stream_id: u64,
+        stream_id: FileSystemId,
     },
     /// Carries <https://fs.spec.whatwg.org/#dom-filesystemfilehandle-createsyncaccesshandle> step 6 to the file system queue.
     CreateSyncAccessHandle {
         reply: FileSystemReplyTarget,
-        call: u64,
+        call: FileSystemId,
         content_process: Uuid,
         env: EventLoopId,
         storage_key: String,
@@ -338,7 +363,7 @@ pub enum FileSystemRequest {
         reply: ipc::IpcSender<FileSystemSyncReply>,
         content_process: Uuid,
         env: EventLoopId,
-        access_id: u64,
+        access_id: FileSystemId,
         size: u64,
         at: Option<u64>,
     },
@@ -347,7 +372,7 @@ pub enum FileSystemRequest {
         reply: ipc::IpcSender<FileSystemSyncReply>,
         content_process: Uuid,
         env: EventLoopId,
-        access_id: u64,
+        access_id: FileSystemId,
         data: SharedBytes,
         at: Option<u64>,
     },
@@ -356,7 +381,7 @@ pub enum FileSystemRequest {
         reply: ipc::IpcSender<FileSystemSyncReply>,
         content_process: Uuid,
         env: EventLoopId,
-        access_id: u64,
+        access_id: FileSystemId,
         new_size: u64,
     },
     /// Carries <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-getsize> step 2 to the file system queue.
@@ -364,21 +389,21 @@ pub enum FileSystemRequest {
         reply: ipc::IpcSender<FileSystemSyncReply>,
         content_process: Uuid,
         env: EventLoopId,
-        access_id: u64,
+        access_id: FileSystemId,
     },
     /// Carries <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-flush> step 2 to the file system queue.
     SyncAccessFlush {
         reply: ipc::IpcSender<FileSystemSyncReply>,
         content_process: Uuid,
         env: EventLoopId,
-        access_id: u64,
+        access_id: FileSystemId,
     },
     /// Carries <https://fs.spec.whatwg.org/#dom-filesystemsyncaccesshandle-close> step 5 to the file system queue.
     SyncAccessClose {
         reply: ipc::IpcSender<FileSystemSyncReply>,
         content_process: Uuid,
         env: EventLoopId,
-        access_id: u64,
+        access_id: FileSystemId,
     },
     /// Carries the four synchronous read methods of
     /// <https://w3c.github.io/FileAPI/#dfn-FileReaderSync> to net.
@@ -394,8 +419,14 @@ pub enum FileSystemRequest {
         content_process: Uuid,
         env: EventLoopId,
         storage_key: String,
-        stream_id: u64,
+        stream_id: FileSystemId,
         blob: SerializedBlob,
+    },
+    /// Cancels an active get stream read and releases its shared locks.
+    CancelStream {
+        content_process: Uuid,
+        env: EventLoopId,
+        stream_id: FileSystemId,
     },
     /// Releases the locks and access handles of one content environment.
     ReleaseEnvironment {

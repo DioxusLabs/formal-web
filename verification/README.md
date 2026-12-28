@@ -379,11 +379,12 @@ operation at a time while different keys can be in flight together.
 Each realm (window or dedicated worker) has its own file system environment id,
 which every `FileSystem` trace event carries as its first argument; the trace
 consumer's `TraceEnvironments` is the set of ids in the trace and
-`TraceWorkers` comes from the sync-access-handle script events.  Code ids for
-entries, writable streams, access handles, readable streams and promises are
-code-local counters, so the trace data renderer renumbers them to the model's
-1-based id spaces in event order; file handles are found by environment and
-name, and `File` script objects by environment, entry and version.
+`TraceWorkers` comes from the sync-access-handle script events.  Entry ids are
+a persisted counter, and stream, access-handle, iterator and promise ids are a
+UUID scope plus a local counter; the trace data renderer renumbers the distinct
+code ids to the model's 1-based id spaces in event order.  File handles are
+found by environment and name, and `File` script objects by environment, entry
+and version.
 
 Content traces script calls before sending their request to net (the script
 actions), traces `RunTask` when a `FileSystemTask` runs on the window or worker
@@ -391,9 +392,12 @@ event loop, `ResumeWorker` after a synchronous reply returns, and `Unload`
 when a document or worker tears down before sending `ReleaseEnvironment`.  Net
 traces `StartFileSystemOperation` when a storage key's queue head is
 dispatched to the file system worker pool, each queue step when its worker
-completes and the head is removed, `ReadChunk` for the whole-byte-sequence read
-and for the loop close before sending the stream chunk task, and
-`ReleaseEnvironment` when the environment release marker runs.  Each net event
+completes and the head is removed, one `ReadChunk` per streamed chunk and one
+for the loop close before sending its task, `CancelStream` when an active read
+is cancelled, and `ReleaseEnvironment` when the environment release marker
+runs.  `ReadChunk` carries the referenced entry's lock state, and the trace
+wrapper checks that state against the model before running the action, so a
+read without the model's shared lock fails validation.  Each net event
 carries the storage key as its last argument; the trace renderer maps storage
 keys to the model's `StorageKeys` and environments to their keys so script
 actions enqueue onto the environment's key queue.  A get-stream read takes a shared lock on its file entry for
@@ -405,10 +409,9 @@ The model omits subdirectories, directory iteration, `resolve()`,
 `isSameEntry()`, `getDirectoryHandle()`, `seek` and `truncate`, so those
 operations produce no `FileSystem` trace events and the verification page
 uses only modeled operations.  The model's file data is a sequence of abstract
-chunks (one per write), while code reads the whole file in one go; a file
-streamed after more than one write therefore has a different chunk count than
-the model's `ReadChunk` actions.  The verification page writes a single chunk
-to the file it streams.  `verification/filesystem-trace-page.html` drives the
+chunks (one per write), while code reads bounded byte chunks; the verification
+page writes a single chunk to each file it streams, so the model's `ReadChunk`
+chunk count matches.  `verification/filesystem-trace-page.html` drives the
 window workflow (getDirectory, getFileHandle, createWritable with buffer and
 File chunks, close, rejected write, abort, getFile, get stream, removeEntry),
 a child frame on its own file URL with a second storage key, and a data-URL

@@ -815,7 +815,11 @@ impl SharedBytes {
     }
 
     pub fn into_vec(self) -> Vec<u8> {
-        self.0.into_inner().take().unwrap_or_default()
+        let fallback = self.0.clone();
+        match self.0.into_inner().take() {
+            Some(bytes) => bytes,
+            None => fallback.as_slice().to_vec(),
+        }
     }
 }
 

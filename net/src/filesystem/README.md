@@ -24,20 +24,35 @@ timestamps) and `files/<entry-id>` for file bytes.  Entry ids are allocated
 from a persisted global counter, never reused, and stable across restarts, so
 web-visible names live only in the table and two names differing only in case
 never share a disk file on a case-insensitive filesystem.  File sizes are
-capped until storage quotas exist.
+capped until storage quotas exist.  A missing `table.json` creates a fresh
+root; any other read or parse failure fails the storage-key load and refuses
+later requests for that key instead of replacing the table.  Table writes
+write and sync a temporary file before renaming it, and a failed table write
+fails the operation.  Removal persists the table before deleting entry files so
+a crash leaves orphan files rather than entries without data; removed entries
+are deleted from the manager's maps, and an exhausted directory iterator is
+removed from its map when it yields its last result.
 
 Entry locks are open, taken-shared with a count, or taken-exclusive.
 Writable streams keep their buffer in a swap file under
-`<storage-root>/filesystem/swap`; writes and truncates update the swap file in
-place, and closing syncs and atomically renames the swap file over the entry
-and increments its version.  Sync access handles use the same entry bytes
-through the entry's exclusive lock and reply over the per-request synchronous
-IPC channel; `flush()` calls `sync_all()`.
+`<storage-root>/filesystem/swap`; stale swap files are removed when net
+starts, writes and truncates update the swap file in place, and closing syncs
+and atomically renames the swap file over the entry and increments its version.
+Sync access handles use the same entry bytes through the entry's exclusive lock
+and reply over the per-request synchronous IPC channel; writes and truncates
+update the entry's version and timestamp in memory and `flush()` and `close()`
+sync the file and write the entry table, so a crash before either leaves stale
+metadata on disk.  Stream, access and iterator ids carry the owning content
+process or realm UUID as their scope, so a sequential local id cannot address
+another process's or realm's record.
 
-`get stream` reads the whole byte sequence of the blob in one go and sends it
-back as one stream chunk task.  A read of a file entry takes a shared lock on
-that entry and holds it until the read finishes, errors, or its environment is
-released.  File copies — both writing a referenced `File` into a writable
+`get stream` takes a shared lock on each referenced file entry when the queue
+head runs, then reads the blob off the key queue one bounded chunk per pool job
+and sends each chunk as a stream chunk task, followed by a close task (or an
+error task when the entry changed, was removed, or became unreadable).  The
+lock is held until the last chunk, error, cancellation (`CancelStream`), or
+environment release, and each `ReadChunk` trace event records the entry's lock
+state for model validation.  File copies — both writing a referenced `File` into a writable
 stream and copying a referenced blob for Indexed Database storage — run on the
 file system pool in bounded chunks while their operation holds the key queue.
 The Indexed Database copy is asynchronous: the put request waits in the

@@ -2,7 +2,7 @@
 
 use crate::filesystem::realm::start_iteration_call;
 use crate::webidl::{AsyncValueIterable, create_value_async_iterator};
-use ipc_messages::filesystem::{FileSystemRequest, SignedLocator};
+use ipc_messages::filesystem::{FileSystemId, FileSystemRequest, SignedLocator};
 use js_engine::{Completion, ExecutionContext, JsTypes, gc_struct};
 
 use crate::filesystem::realm::{PromiseKind, start_file_system_call, with_file_system_realm};
@@ -307,7 +307,7 @@ impl FileSystemDirectoryHandle {
     /// <https://fs.spec.whatwg.org/#ref-for-dfn-get-the-next-iteration-result>
     pub(crate) fn next_iteration_entry(
         &self,
-        iterator_id: u64,
+        iterator_id: FileSystemId,
         kind: PromiseKind,
         ec: &mut dyn ExecutionContext<Types>,
     ) -> Completion<JsObject, Types> {
@@ -326,7 +326,7 @@ pub(crate) struct DirectoryIteratorState {
     #[ignore_trace]
     kind: PromiseKind,
     #[ignore_trace]
-    iterator_id: u64,
+    iterator_id: FileSystemId,
 }
 
 impl AsyncValueIterable for FileSystemDirectoryHandle {

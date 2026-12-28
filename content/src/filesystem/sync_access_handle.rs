@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use ipc::SharedBytes;
 use ipc_messages::content::EventLoopId;
-use ipc_messages::filesystem::{FileSystemRequest, FileSystemSyncReply};
+use ipc_messages::filesystem::{FileSystemId, FileSystemRequest, FileSystemSyncReply};
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext};
 use uuid::Uuid;
@@ -22,13 +22,13 @@ use crate::webidl::dom_exception::invalid_state_error_value;
 #[gc_struct]
 pub(crate) struct FileSystemSyncAccessHandle {
     #[ignore_trace]
-    pub(crate) access_id: u64,
+    pub(crate) access_id: FileSystemId,
     #[ignore_trace]
     pub(crate) closed: Rc<Cell<bool>>,
 }
 
 impl FileSystemSyncAccessHandle {
-    pub(crate) fn new(access_id: u64) -> Self {
+    pub(crate) fn new(access_id: FileSystemId) -> Self {
         Self {
             access_id,
             closed: Rc::new(Cell::new(false)),

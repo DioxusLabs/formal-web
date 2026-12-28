@@ -1,19 +1,21 @@
 //! Tasks queued by the File System and File API parallel steps.
 
-use ipc_messages::filesystem::{FileSystemError, FileSystemTask, FileSystemTaskValue};
+use ipc_messages::filesystem::{
+    FileSystemError, FileSystemId, FileSystemTask, FileSystemTaskValue,
+};
 use js_engine::{Completion, ExecutionContext, JsTypes};
 
 use crate::fileapi::blob::bytes_to_js_value;
 use crate::fileapi::create_file_from_reference;
 use crate::filesystem::realm::{
-    PendingOperation, PromiseKind, StreamDelivery, error_value, make_handle_object,
+    PendingOperation, PromiseKind, StreamDelivery, StreamEvent, error_value, make_handle_object,
     with_file_system_realm,
 };
 use crate::filesystem::sync_access_handle::FileSystemSyncAccessHandle;
 use crate::filesystem::writable::create_from_stream_id;
 use crate::js::Types;
 use crate::streams::{
-    ReadableStream, close_readable_stream_from_native, enqueue_chunk_into_readable_stream,
+    close_readable_stream_from_native, enqueue_chunk_into_readable_stream,
     error_readable_stream_from_native,
 };
 use crate::webidl::bindings::create_interface_instance;
@@ -31,11 +33,12 @@ pub(crate) fn handle_file_system_task(
         FileSystemTask::StreamChunk { stream_id, result } => {
             handle_stream_chunk(stream_id, result.map(|bytes| bytes.into_vec()), ec)
         }
+        FileSystemTask::StreamClose { stream_id } => handle_stream_close(stream_id, ec),
     }
 }
 
 fn handle_settle(
-    call: u64,
+    call: FileSystemId,
     result: Result<FileSystemTaskValue, FileSystemError>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
@@ -135,20 +138,58 @@ fn task_value_to_js(
 }
 
 fn handle_stream_chunk(
-    stream_id: u64,
+    stream_id: FileSystemId,
     result: Result<Vec<u8>, FileSystemError>,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<(), Types> {
-    let delivery = with_file_system_realm(ec, |realm, ec| {
-        Ok(realm.take_stream_chunk(stream_id, result, ec))
-    })?;
+    let delivery =
+        with_file_system_realm(
+            ec,
+            |realm, ec| Ok(realm.stream_chunk(stream_id, result, ec)),
+        )?;
     let Some(delivery) = delivery else {
         return Ok(());
     };
+    handle_stream_delivery(delivery, ec)
+}
+
+fn handle_stream_close(
+    stream_id: FileSystemId,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
+    let delivery = with_file_system_realm(ec, |realm, ec| Ok(realm.stream_close(stream_id, ec)))?;
+    let Some(delivery) = delivery else {
+        return Ok(());
+    };
+    handle_stream_delivery(delivery, ec)
+}
+
+fn handle_stream_delivery(
+    delivery: StreamDelivery,
+    ec: &mut dyn ExecutionContext<Types>,
+) -> Completion<(), Types> {
     match delivery {
-        StreamDelivery::Readable { stream, result } => {
-            deliver_readable_stream_chunk(&stream, result, ec)?;
-        }
+        StreamDelivery::Readable { stream, event } => match event {
+            StreamEvent::Chunk(bytes) => {
+                if !bytes.is_empty() {
+                    // Step 3.1.2.2: Let chunk be a new Uint8Array wrapping an ArrayBuffer containing bytes. If creating the ArrayBuffer throws an exception, then error stream with that exception and abort these steps.
+                    let view = create_uint8_array_from_bytes(&bytes, ec)?;
+                    // Step 3.1.2.3: Enqueue chunk in stream.
+                    enqueue_chunk_into_readable_stream(
+                        &stream,
+                        Types::value_from_object(view),
+                        ec,
+                    )?;
+                }
+                Ok(())
+            }
+            StreamEvent::Close => close_readable_stream_from_native(&stream, ec),
+            StreamEvent::Error(error) => {
+                // Step 3.1.2.1: If bytes is failure, then error stream with a failure reason and abort these steps.
+                let reason = error_value(&error, ec);
+                error_readable_stream_from_native(&stream, reason, ec)
+            }
+        },
         StreamDelivery::BlobBytes {
             kind,
             resolvers,
@@ -165,6 +206,7 @@ fn handle_stream_chunk(
                     ec.call(&resolvers.resolve, &undefined, &[value])?;
                 }
             }
+            Ok(())
         }
         StreamDelivery::FileReader {
             reader,
@@ -172,39 +214,8 @@ fn handle_stream_chunk(
             operation,
             type_,
             result,
-        } => {
-            reader.handle_read_operation_result(generation, operation, type_, result, ec)?;
-        }
+        } => reader.handle_read_operation_result(generation, operation, type_, result, ec),
     }
-    Ok(())
-}
-
-/// <https://w3c.github.io/FileAPI/#blob-get-stream>
-fn deliver_readable_stream_chunk(
-    stream: &ReadableStream,
-    result: Result<Vec<u8>, FileSystemError>,
-    ec: &mut dyn ExecutionContext<Types>,
-) -> Completion<(), Types> {
-    match result {
-        Err(error) => {
-            // Step 3.1.2.1: If bytes is failure, then error stream with a failure reason and abort these steps.
-            let reason = error_value(&error, ec);
-            error_readable_stream_from_native(stream, reason, ec)?;
-        }
-        Ok(bytes) => {
-            // Step 3.1.2.2: Let chunk be a new Uint8Array wrapping an ArrayBuffer containing bytes. If creating the ArrayBuffer throws an exception, then error stream with that exception and abort these steps.
-            if !bytes.is_empty() {
-                let view = create_uint8_array_from_bytes(&bytes, ec)?;
-                // Step 3.1.2.3: Enqueue chunk in stream.
-                enqueue_chunk_into_readable_stream(stream, Types::value_from_object(view), ec)?;
-            }
-            // Note: The spec's reading loop closes the stream after the last
-            // chunk; net delivers the whole byte sequence in one task and the
-            // stream closes here.
-            close_readable_stream_from_native(stream, ec)?;
-        }
-    }
-    Ok(())
 }
 
 fn make_iterator_result(

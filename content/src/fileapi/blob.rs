@@ -3,7 +3,8 @@
 use std::mem::take;
 
 use ipc_messages::filesystem::{
-    FileReference, FileSystemError, FileSystemRequest, SerializedBlob, SerializedBlobPart,
+    FileReference, FileSystemError, FileSystemId, FileSystemRequest, SerializedBlob,
+    SerializedBlobPart,
 };
 use js_engine::gc_struct;
 use js_engine::{Completion, ExecutionContext, JsTypes};
@@ -361,8 +362,9 @@ impl Blob {
         // Step 3: Run the following steps in parallel:
         // Note: For a Blob whose parts are all bytes, the bytes are enqueued
         // inline below without a file reading task. For a file reference, the
-        // network process reads the whole blob in one go and sends one
-        // FileSystemTask::StreamChunk, which content runs as the queued task.
+        // network process reads the blob in bounded chunks and sends each as
+        // a FileSystemTask::StreamChunk followed by StreamClose; content runs
+        // each as the queued task.
         if let Some(bytes) = memory_bytes {
             if !bytes.is_empty() {
                 // Step 3.1.2.2: Let chunk be a new Uint8Array wrapping an ArrayBuffer containing bytes. If creating the ArrayBuffer throws an exception, then error stream with that exception and abort these steps.
@@ -554,14 +556,14 @@ pub(crate) fn process_blob_parts(
 
 /// <https://w3c.github.io/FileAPI/#blob-get-stream>
 pub(crate) fn start_get_stream(
-    stream_id: u64,
+    stream_id: FileSystemId,
     blob: &SerializedBlob,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<Result<(), FileSystemError>, Types> {
     // Step 3: Run the following steps in parallel:
     // Note: This sends the request that starts step 3 in the network process
-    // (net/src/filesystem/manager.rs::get_stream); net reads the whole blob
-    // and sends the resulting bytes back as one queued task.
+    // (net/src/filesystem/manager.rs::prepare_stream); net reads the blob in
+    // bounded chunks and sends each chunk and the close as queued tasks.
     let info = match file_system_realm_info(ec)? {
         Ok(info) => info,
         Err(error) => return Ok(Err(error)),

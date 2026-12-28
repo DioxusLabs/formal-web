@@ -15,6 +15,7 @@ use crate::{
 };
 
 use super::{SourceMethod, WritableStream, WritableStreamController, WritableStreamState};
+use ipc_messages::filesystem::FileSystemId;
 
 type JsValue = <Types as JsTypes>::JsValue;
 type JsObject = <Types as JsTypes>::JsObject;
@@ -60,7 +61,7 @@ pub(crate) enum WriteAlgorithm {
     JavaScript(SourceMethod),
     FileSystemWritable {
         #[ignore_trace]
-        stream_id: u64,
+        stream_id: FileSystemId,
     },
 }
 
@@ -101,7 +102,7 @@ pub(crate) enum CloseAlgorithm {
     JavaScript(SourceMethod),
     FileSystemWritable {
         #[ignore_trace]
-        stream_id: u64,
+        stream_id: FileSystemId,
     },
 }
 
@@ -129,7 +130,7 @@ pub(crate) enum AbortAlgorithm {
     JavaScript(SourceMethod),
     FileSystemWritable {
         #[ignore_trace]
-        stream_id: u64,
+        stream_id: FileSystemId,
     },
 }
 
@@ -352,7 +353,7 @@ impl WritableStreamDefaultController {
     pub(crate) fn file_system_abort_stream_id(
         &self,
         ec: &mut dyn ExecutionContext<Types>,
-    ) -> Completion<Option<u64>, Types> {
+    ) -> Completion<Option<FileSystemId>, Types> {
         Ok(match self.abort_algorithm.get(ec) {
             Some(AbortAlgorithm::FileSystemWritable { stream_id }) => Some(stream_id),
             _ => None,

@@ -309,8 +309,10 @@ GetStreamStepsTrace ==
 ReadChunkTrace ==
     /\ trace_index \in 1..TraceLength
     /\ CurrentEvent = "ReadChunk"
-    /\ Len(CurrentArgs) = 2
-    /\ Base!ReadChunk(EventArg(2))
+    /\ Len(CurrentArgs) = 3
+    /\ LET s == EventArg(2) IN
+       /\ EventArg(3) = entries[reads[s].entry].lock
+       /\ Base!ReadChunk(s)
     /\ Advance
 
 CancelStreamTrace ==

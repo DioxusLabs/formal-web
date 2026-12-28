@@ -29,6 +29,7 @@ use super::{
     TransformStream, range_error_value,
 };
 use crate::filesystem::realm::cancel_file_system_stream;
+use ipc_messages::filesystem::FileSystemId;
 
 type JsValue = <Types as JsTypes>::JsValue;
 type JsObject = <Types as JsTypes>::JsObject;
@@ -104,7 +105,7 @@ pub(crate) enum CancelAlgorithm {
     TransformStreamDefaultSourceCancel(TransformStream),
     FileSystemBlob {
         #[ignore_trace]
-        stream_id: u64,
+        stream_id: FileSystemId,
     },
 }
 

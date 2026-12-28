@@ -130,9 +130,9 @@ impl FileReader {
         // Step 8: Let chunkPromise be the result of reading a chunk from stream with reader.
         // Step 9: Let isFirstChunk be true.
         // Note: The stream reader is the FileReader stream consumer in
-        // content/src/filesystem/realm.rs; net reads the whole blob and sends
-        // one FileSystemTask::StreamChunk, which content handles as the queued
-        // file reading task.
+        // content/src/filesystem/realm.rs; net reads the blob in chunks and
+        // sends FileSystemTask::StreamChunk tasks followed by StreamClose,
+        // which content accumulates and handles as queued file reading tasks.
         let (stream_id, realm) =
             with_file_system_realm(ec, |realm, _ec| Ok((realm.allocate_id(), realm.clone())))?;
         realm.register_file_reader_stream(
@@ -215,7 +215,7 @@ impl FileReader {
             Ok(bytes) => {
                 // Step 10.1: Wait for chunkPromise to be fulfilled or rejected.
                 // Step 10.2: If chunkPromise is fulfilled, and isFirstChunk is true, queue a task to fire a progress event called loadstart at fr.
-                // Note: This runs in that task (the net StreamChunk task for a
+                // Note: This runs in that task (the net StreamClose task for a
                 // file-backed blob, or FileReaderTask::Fulfilled for a memory
                 // blob).
                 fire_event(ec, &self.event_target, "loadstart", false, 0.0, None)?;

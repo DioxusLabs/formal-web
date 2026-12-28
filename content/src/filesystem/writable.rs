@@ -2,7 +2,7 @@
 
 use ipc::SharedBytes;
 use ipc_messages::filesystem::{
-    FileSystemRequest, FileSystemWriteChunk, FileSystemWriteData, SerializedBlob,
+    FileSystemId, FileSystemRequest, FileSystemWriteChunk, FileSystemWriteData, SerializedBlob,
     SerializedBlobPart,
 };
 use js_engine::gc_struct;
@@ -38,7 +38,7 @@ pub(crate) struct FileSystemWritableFileStream {}
 
 /// <https://fs.spec.whatwg.org/#create-a-new-filesystemwritablefilestream>
 pub(crate) fn create_from_stream_id(
-    stream_id: u64,
+    stream_id: FileSystemId,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsValue, Types> {
     let prototype = get_registry_prototype::<Types, FileSystemWritableFileStream>(ec)
@@ -224,7 +224,7 @@ pub(crate) fn convert_write_chunk(
     }
 }
 
-fn send_abort_writable(stream_id: u64, ec: &mut dyn ExecutionContext<Types>) {
+fn send_abort_writable(stream_id: FileSystemId, ec: &mut dyn ExecutionContext<Types>) {
     let info = match file_system_realm_info(ec) {
         Ok(Ok(info)) => info,
         Ok(Err(error)) => {
@@ -256,7 +256,7 @@ fn send_abort_writable(stream_id: u64, ec: &mut dyn ExecutionContext<Types>) {
 
 /// <https://fs.spec.whatwg.org/#write-a-chunk>
 pub(crate) fn write_a_chunk(
-    stream_id: u64,
+    stream_id: FileSystemId,
     chunk: JsValue,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsObject, Types> {
@@ -362,7 +362,7 @@ pub(crate) fn write_a_chunk(
 
 /// <https://fs.spec.whatwg.org/#create-a-new-filesystemwritablefilestream> step 4.
 pub(crate) fn close_algorithm(
-    stream_id: u64,
+    stream_id: FileSystemId,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsObject, Types> {
     // Step 4.1: Let closeResult be a new promise.
@@ -391,7 +391,7 @@ pub(crate) fn close_algorithm(
 
 /// <https://fs.spec.whatwg.org/#create-a-new-filesystemwritablefilestream> step 5.
 pub(crate) fn abort_algorithm(
-    stream_id: u64,
+    stream_id: FileSystemId,
     _reason: JsValue,
     ec: &mut dyn ExecutionContext<Types>,
 ) -> Completion<JsObject, Types> {
