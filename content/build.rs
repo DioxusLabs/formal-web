@@ -6,18 +6,21 @@
 fn main() {
     let has_boa = std::env::var("CARGO_FEATURE_BOA").is_ok();
     let has_v8 = std::env::var("CARGO_FEATURE_V8").is_ok();
+    let has_quickjs = std::env::var("CARGO_FEATURE_QUICKJS").is_ok();
     let has_wasm = std::env::var("CARGO_FEATURE_WASM").is_ok();
-    let enabled_backend_count = [has_boa, has_v8]
+    let enabled_backend_count = [has_boa, has_v8, has_quickjs]
         .into_iter()
         .filter(|enabled| *enabled)
         .count();
 
     if enabled_backend_count != 1 {
-        panic!("exactly one of `boa` or `v8` must be enabled");
+        panic!("exactly one of `boa`, `v8` or `quickjs` must be enabled");
     }
 
     if has_boa {
         println!("cargo:rustc-cfg=boa_backend");
+    } else if has_quickjs {
+        println!("cargo:rustc-cfg=quickjs_backend");
     } else {
         let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
         let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -36,5 +39,6 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_BOA");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_V8");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_QUICKJS");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_WASM");
 }

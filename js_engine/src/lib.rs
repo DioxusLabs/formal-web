@@ -17,6 +17,7 @@
 //! | [`gc`] | `Trace`, `Finalize`, `GcRootHandle` (engine-specific) |
 //! | [`boa`] | Boa backend (feature = "boa") |
 //! | [`v8`] | V8 backend (feature = "v8") |
+//! | [`quickjs`] | QuickJS backend (feature = "quickjs") |
 //!
 //! ## Feature flags
 //!
@@ -24,6 +25,7 @@
 //! |---|---|---|
 //! | `boa` | Boa (git dep) | **default** |
 //! | `v8` | V8 (macOS arm64) | opt-in |
+//! | `quickjs` | QuickJS-ng | opt-in |
 //!
 //! At most one engine feature can be active.
 
@@ -38,6 +40,9 @@ pub mod boa;
 
 #[cfg(feature = "v8")]
 pub mod v8;
+
+#[cfg(feature = "quickjs")]
+pub mod quickjs;
 
 /// Log an invariant violation and abort the process.
 ///
@@ -70,7 +75,7 @@ pub use enums::{
     IntegrityLevel, IteratorKind, Numeric, PreferredType, PromiseRejectionOperation, PromiseState,
     SharedMemoryOrder, TypedArrayElementType,
 };
-#[cfg(feature = "v8")]
+#[cfg(any(feature = "v8", feature = "quickjs"))]
 pub use gc::associate_existing_object;
 pub use gc::{
     Finalize, GcCell, GcRootHandle, JsTypesGcExt, Trace, create_platform_object, gc_cell_new,
@@ -80,6 +85,9 @@ pub use js_engine_macros::gc_struct_boa as gc_struct;
 
 #[cfg(feature = "v8")]
 pub use js_engine_macros::gc_struct_v8 as gc_struct;
+
+#[cfg(feature = "quickjs")]
+pub use js_engine_macros::gc_struct_quickjs as gc_struct;
 
 pub use js_engine_macros::ignore_trace;
 pub use records::{

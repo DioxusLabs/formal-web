@@ -346,7 +346,7 @@ shared dependency resolution and incremental compilation.
   - `formal-web-graphics` owns per-webview compositors and runs the media backend (video/audio
     playback) in-process. It receives `PaintFrame` and media-command payloads and sends back
     composed scenes with `FrameHitInfo` for hit-testing.
-- **`js_engine` crate**: a generic JS engine trait and ECMA-262 abstract operations. Two backends: V8 (default, runs WPT) and Boa (opt-in). The `wasm` feature is the Wasmtime-based WebAssembly implementation for the Boa engine only (V8 implements WebAssembly natively). See `js_engine/README.md`.
+- **`js_engine` crate**: a generic JS engine trait and ECMA-262 abstract operations. Three backends: V8 (default, runs WPT), Boa (opt-in) and QuickJS (opt-in, `js_engine` and `content` only). The `wasm` feature is the Wasmtime-based WebAssembly implementation for the Boa engine only (V8 implements WebAssembly natively). See `js_engine/README.md`.
 - **`js_engine_macros` crate**: proc-macro companion providing `#[gc_struct]` for GC-traced platform objects.
 
 ### Feature flags

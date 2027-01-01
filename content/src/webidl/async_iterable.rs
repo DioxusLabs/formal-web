@@ -218,9 +218,9 @@ where
 
 // SAFETY: with neither engine feature compiled there is no GC to trace; the
 // impl only satisfies the bound.
-#[cfg(all(not(feature = "boa"), not(feature = "v8")))]
+#[cfg(not(any(feature = "boa", feature = "v8", feature = "quickjs")))]
 unsafe impl<T: AsyncValueIterable + 'static> js_engine::gc::Trace for DefaultAsyncIterator<T> {}
-#[cfg(all(not(feature = "boa"), not(feature = "v8")))]
+#[cfg(not(any(feature = "boa", feature = "v8", feature = "quickjs")))]
 impl<T: AsyncValueIterable + 'static> js_engine::gc::Finalize for DefaultAsyncIterator<T> {}
 
 // V8: the iterator walks its traced fields; the promise cell keeps its JS
@@ -250,7 +250,21 @@ unsafe impl<T: AsyncValueIterable + 'static> js_engine::gc::Trace for DefaultAsy
         self.ongoing_promise.make_strong(ec);
     }
 }
-#[cfg(feature = "v8")]
+// QuickJS: the iterator reports the same fields.
+// SAFETY: `trace` visits every traced field (target, state, promise cell)
+// exactly once.
+#[cfg(feature = "quickjs")]
+unsafe impl<T: AsyncValueIterable + 'static> js_engine::gc::Trace for DefaultAsyncIterator<T> {
+    unsafe fn trace(&self, tracer: &mut js_engine::quickjs::Tracer) {
+        // SAFETY: Delegated to the field traces.
+        unsafe {
+            js_engine::gc::Trace::trace(&self.target, tracer);
+            js_engine::gc::Trace::trace(&self.state, tracer);
+            js_engine::gc::Trace::trace(&self.ongoing_promise, tracer);
+        }
+    }
+}
+#[cfg(any(feature = "v8", feature = "quickjs"))]
 impl<T: AsyncValueIterable + 'static> js_engine::gc::Finalize for DefaultAsyncIterator<T> {}
 
 impl<T> DefaultAsyncIterator<T>

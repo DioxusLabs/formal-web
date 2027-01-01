@@ -74,6 +74,9 @@ pub(crate) type Types = js_engine::boa::BoaTypes;
 #[cfg(v8_backend)]
 pub(crate) type Types = js_engine::v8::V8Types;
 
+#[cfg(quickjs_backend)]
+pub(crate) type Types = js_engine::quickjs::QjsTypes;
+
 /// Content-level type alias for the concrete JS engine in use.
 /// `BoaContext` on Boa and `V8Engine` on V8.
 #[cfg(boa_backend)]
@@ -82,6 +85,9 @@ pub(crate) type Engine = js_engine::boa::BoaContext;
 #[cfg(v8_backend)]
 pub(crate) type Engine = js_engine::v8::V8Engine;
 
+#[cfg(quickjs_backend)]
+pub(crate) type Engine = js_engine::quickjs::QjsEngine;
+
 /// Content-level type alias for the realm microtask-queue handle: the queue a
 /// DOM hook posts work to when it runs without an execution context.
 #[cfg(boa_backend)]
@@ -89,6 +95,9 @@ pub(crate) type RealmJobQueue = js_engine::boa::BoaRealmJobQueue;
 
 #[cfg(v8_backend)]
 pub(crate) type RealmJobQueue = js_engine::v8::V8RealmJobQueue;
+
+#[cfg(quickjs_backend)]
+pub(crate) type RealmJobQueue = js_engine::quickjs::QjsRealmJobQueue;
 
 /// A microtask that runs in one realm.
 pub(crate) type RealmJob = js_engine::RealmJob<Types>;
