@@ -197,7 +197,7 @@ where
             // synchronously, so the reference does not outlive the call.
             let engine: &mut BoaContext =
                 unsafe { &mut *(context as *mut Context as *mut BoaContext) };
-            behaviour(args, this.clone(), captures, engine).map_err(JsError::from_opaque)
+            behaviour(args, this.clone(), captures, engine).map_err(error_from_value)
         },
         captures,
     );
@@ -556,7 +556,54 @@ impl Default for BoaContext {
 }
 
 fn into_completion<T>(result: JsResult<T>, context: &mut Context) -> Completion<T, BoaTypes> {
-    result.map_err(|e| e.into_opaque(context).unwrap_or(JsValue::undefined()))
+    result.map_err(|error| error_to_value(error, context))
+}
+
+/// Carries an error that script cannot catch, such as an exceeded runtime
+/// limit, through a [`Completion`], whose error type is a `JsValue`.
+#[derive(boa_gc::Trace, boa_gc::Finalize, boa_engine::JsData)]
+struct UncatchableError(JsError);
+
+/// The inverse of [`error_from_value`].
+fn error_to_value(error: JsError, context: &mut Context) -> JsValue {
+    let error = match error.into_opaque(context) {
+        Ok(value) => return value,
+        Err(error) => error,
+    };
+    let message = error
+        .as_engine()
+        .map_or_else(|| error.to_string(), ToString::to_string);
+    let prototype = context.intrinsics().constructors().error().prototype();
+    let object = JsObject::from_proto_and_data(Some(prototype), UncatchableError(error));
+    object.insert_property(
+        boa_engine::js_string!("message"),
+        boa_engine::property::CompletePropertyDescriptor::Data {
+            value: boa_engine::JsString::from(message).into(),
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        },
+    );
+    object.into()
+}
+
+/// Converts the error of a [`Completion`] to the error Boa should propagate,
+/// restoring one that script cannot catch.
+fn error_from_value(value: JsValue) -> JsError {
+    let uncatchable = value.as_object().and_then(|object| {
+        object
+            .downcast_ref::<UncatchableError>()
+            .map(|error| error.0.clone())
+    });
+    uncatchable.unwrap_or_else(|| JsError::from_opaque(value))
+}
+
+fn is_uncatchable<T>(completion: &Completion<T, BoaTypes>) -> bool {
+    completion.as_ref().is_err_and(|value| {
+        value
+            .as_object()
+            .is_some_and(|object| object.is::<UncatchableError>())
+    })
 }
 
 fn typed_array_element_size(element_type: TypedArrayElementType) -> u64 {
@@ -1463,6 +1510,10 @@ impl ExecutionContext<BoaTypes> for BoaContext {
         iterator: IteratorRecord<BoaTypes>,
         completion: Completion<JsValue, BoaTypes>,
     ) -> Completion<JsValue, BoaTypes> {
+        // An uncatchable error stops script, so `return` must not run.
+        if is_uncatchable(&completion) {
+            return completion;
+        }
         let iter_value = JsValue::from(iterator.iterator);
         let return_key: PropertyKey = boa_engine::js_string!("return").into();
         let inner_result = self.get_method(iter_value.clone(), return_key);
@@ -1474,12 +1525,16 @@ impl ExecutionContext<BoaTypes> for BoaContext {
                 return completion;
             }
             Err(e) => {
-                if completion.is_err() {
+                let inner_result = Err(e);
+                if completion.is_err() && !is_uncatchable(&inner_result) {
                     return completion;
                 }
-                return Err(e);
+                return inner_result;
             }
         };
+        if is_uncatchable(&inner_result) {
+            return inner_result;
+        }
         let completion_value = completion?;
         let inner_value = inner_result?;
         if !inner_value.is_object() {
@@ -1497,6 +1552,10 @@ impl ExecutionContext<BoaTypes> for BoaContext {
         iterator: IteratorRecord<BoaTypes>,
         completion: Completion<JsValue, BoaTypes>,
     ) -> Completion<JsValue, BoaTypes> {
+        // An uncatchable error stops script, so `return` must not run.
+        if is_uncatchable(&completion) {
+            return completion;
+        }
         let iter_value = JsValue::from(iterator.iterator);
         let return_key: PropertyKey = boa_engine::js_string!("return").into();
         let inner_result = self.get_method(iter_value.clone(), return_key);
@@ -1515,19 +1574,21 @@ impl ExecutionContext<BoaTypes> for BoaContext {
                         completion
                     }
                     Err(e) => {
-                        if completion.is_err() {
+                        let inner_result = Err(e);
+                        if completion.is_err() && !is_uncatchable(&inner_result) {
                             return completion;
                         }
-                        Err(e)
+                        inner_result
                     }
                 }
             }
             Ok(None) => completion,
             Err(e) => {
-                if completion.is_err() {
+                let inner_result = Err(e);
+                if completion.is_err() && !is_uncatchable(&inner_result) {
                     return completion;
                 }
-                Err(e)
+                inner_result
             }
         }
     }
@@ -1779,11 +1840,7 @@ impl ExecutionContext<BoaTypes> for BoaContext {
         macro_rules! write_view {
             ($view:ty, $size:expr) => {{
                 let view = <$view>::from_array_buffer(array_buffer.clone(), &mut self.context)
-                    .map_err(|error| {
-                        error
-                            .into_opaque(&mut self.context)
-                            .unwrap_or(JsValue::undefined())
-                    })?;
+                    .map_err(|error| error_to_value(error, &mut self.context))?;
                 let source = JsArray::from_iter([value], &mut self.context);
                 view.set_values(
                     JsValue::from(source),
@@ -1791,11 +1848,7 @@ impl ExecutionContext<BoaTypes> for BoaContext {
                     &mut self.context,
                 )
                 .map(|_| ())
-                .map_err(|error| {
-                    error
-                        .into_opaque(&mut self.context)
-                        .unwrap_or(JsValue::undefined())
-                })
+                .map_err(|error| error_to_value(error, &mut self.context))
             }};
         }
         match element_type {
@@ -1823,20 +1876,12 @@ impl ExecutionContext<BoaTypes> for BoaContext {
         bytes: &[u8],
     ) -> Completion<(), BoaTypes> {
         let view = JsUint8Array::from_array_buffer(array_buffer.clone(), &mut self.context)
-            .map_err(|error| {
-                error
-                    .into_opaque(&mut self.context)
-                    .unwrap_or(JsValue::undefined())
-            })?;
+            .map_err(|error| error_to_value(error, &mut self.context))?;
         let source =
             JsArray::from_iter(bytes.iter().copied().map(JsValue::from), &mut self.context);
         view.set_values(JsValue::from(source), Some(byte_offset), &mut self.context)
             .map(|_| ())
-            .map_err(|error| {
-                error
-                    .into_opaque(&mut self.context)
-                    .unwrap_or(JsValue::undefined())
-            })
+            .map_err(|error| error_to_value(error, &mut self.context))
     }
 
     // ── §23.2 TypedArray Objects ──────────────────────────────────────────
@@ -2037,10 +2082,9 @@ impl ExecutionContext<BoaTypes> for BoaContext {
     fn get_date_value(&mut self, date: &JsObject) -> Completion<f64, BoaTypes> {
         let js_date = JsDate::from_object(date.clone())
             .map_err(|_| self.new_type_error("object is not a Date"))?;
-        let time = js_date.get_time(&mut self.context).map_err(|e| {
-            e.into_opaque(&mut self.context)
-                .unwrap_or_else(|_| JsValue::undefined())
-        })?;
+        let time = js_date
+            .get_time(&mut self.context)
+            .map_err(|e| error_to_value(e, &mut self.context))?;
         time.as_number()
             .ok_or_else(|| self.new_type_error("Date.getTime did not return a number"))
     }
@@ -2050,20 +2094,18 @@ impl ExecutionContext<BoaTypes> for BoaContext {
     fn get_regexp_source(&mut self, regexp: &JsObject) -> Completion<String, BoaTypes> {
         let js_regexp = JsRegExp::from_object(regexp.clone())
             .map_err(|_| self.new_type_error("object is not a RegExp"))?;
-        let source: String = js_regexp.source(&mut self.context).map_err(|e| {
-            e.into_opaque(&mut self.context)
-                .unwrap_or_else(|_| JsValue::undefined())
-        })?;
+        let source: String = js_regexp
+            .source(&mut self.context)
+            .map_err(|e| error_to_value(e, &mut self.context))?;
         Ok(source)
     }
 
     fn get_regexp_flags(&mut self, regexp: &JsObject) -> Completion<String, BoaTypes> {
         let js_regexp = JsRegExp::from_object(regexp.clone())
             .map_err(|_| self.new_type_error("object is not a RegExp"))?;
-        let flags: String = js_regexp.flags(&mut self.context).map_err(|e| {
-            e.into_opaque(&mut self.context)
-                .unwrap_or_else(|_| JsValue::undefined())
-        })?;
+        let flags: String = js_regexp
+            .flags(&mut self.context)
+            .map_err(|e| error_to_value(e, &mut self.context))?;
         Ok(flags)
     }
 
@@ -2131,10 +2173,7 @@ impl ExecutionContext<BoaTypes> for BoaContext {
     ) -> Completion<(), BoaTypes> {
         map.set(key, value, &mut self.context)
             .map(|_| ())
-            .map_err(|e| {
-                e.into_opaque(&mut self.context)
-                    .unwrap_or_else(|_| JsValue::undefined())
-            })
+            .map_err(|e| error_to_value(e, &mut self.context))
     }
 
     // ── §24.2 Set ────────────────────────────────────────────────────────
@@ -2150,10 +2189,9 @@ impl ExecutionContext<BoaTypes> for BoaContext {
     }
 
     fn set_add_entry(&mut self, set: &JsSet, value: JsValue) -> Completion<(), BoaTypes> {
-        set.add(value, &mut self.context).map(|_| ()).map_err(|e| {
-            e.into_opaque(&mut self.context)
-                .unwrap_or_else(|_| JsValue::undefined())
-        })
+        set.add(value, &mut self.context)
+            .map(|_| ())
+            .map_err(|e| error_to_value(e, &mut self.context))
     }
 
     // ── §27 Promise ───────────────────────────────────────────────────────
@@ -2505,10 +2543,7 @@ impl ExecutionContext<BoaTypes> for BoaContext {
                 Some(&proxy_ctor),
                 &mut self.context,
             )
-            .map_err(|e| {
-                e.into_opaque(&mut self.context)
-                    .unwrap_or_else(|_| boa_engine::JsValue::undefined())
-            })
+            .map_err(|e| error_to_value(e, &mut self.context))
     }
 
     // ── String Utilities ─────────────────────────────────────────────
@@ -2544,10 +2579,9 @@ impl ExecutionContext<BoaTypes> for BoaContext {
             ),
             &mut self.context,
         )?;
-        let length = length_val.to_length(&mut self.context).map_err(|e| {
-            e.into_opaque(&mut self.context)
-                .unwrap_or_else(|_| JsValue::undefined())
-        })?;
+        let length = length_val
+            .to_length(&mut self.context)
+            .map_err(|e| error_to_value(e, &mut self.context))?;
         let index_key = PropertyKey::from(length);
         // Set the value at the new index and update length.
         into_completion(
@@ -2593,7 +2627,7 @@ impl ExecutionContext<BoaTypes> for BoaContext {
             Ok(v) => Ok(
                 serde_json::to_string(&v.unwrap_or(serde_json::Value::Null)).unwrap_or_default()
             ),
-            Err(e) => Err(e.into_opaque(ctx).unwrap_or(JsValue::undefined())),
+            Err(error) => Err(error_to_value(error, ctx)),
         }
     }
 
@@ -3008,19 +3042,13 @@ fn descriptor_field_value(
     let field_key = PropertyKey::from(boa_engine::js_string!(field_name));
     let present = descriptor_obj
         .has_property(field_key.clone(), context)
-        .map_err(|error| {
-            error
-                .into_opaque(context)
-                .unwrap_or_else(|_| JsValue::undefined())
-        })?;
+        .map_err(|error| error_to_value(error, context))?;
     if !present {
         return Ok(None);
     }
-    let value = descriptor_obj.get(field_key, context).map_err(|error| {
-        error
-            .into_opaque(context)
-            .unwrap_or_else(|_| JsValue::undefined())
-    })?;
+    let value = descriptor_obj
+        .get(field_key, context)
+        .map_err(|error| error_to_value(error, context))?;
     Ok(Some(value))
 }
 
@@ -3071,6 +3099,8 @@ fn has_property_then_get_boolean(
 #[cfg(test)]
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use boa_engine::error::{EngineError, RuntimeLimitError};
 
     use super::*;
     use crate::{ExecutionContext, JsTypes};
@@ -3298,6 +3328,149 @@ mod tests {
             data.downcast_ref::<u32>(),
             Some(&42),
             "the factory result must be installed on the realm global"
+        );
+    }
+
+    fn engine_with_limits(name: &str, behaviour: HostFn) -> BoaContext {
+        let mut engine = BoaContext::new();
+        let limits = engine.context.runtime_limits_mut();
+        limits.set_loop_iteration_limit(50);
+        limits.set_recursion_limit(20);
+        let key = PropertyKey::from(boa_engine::JsString::from(name));
+        let function = engine.create_builtin_fn_static(behaviour, 1, key.clone(), false);
+        engine
+            .context
+            .global_object()
+            .set(key, function, true, &mut engine.context)
+            .expect("the global object is extensible");
+        engine
+    }
+
+    type HostFn = fn(
+        &[JsValue],
+        JsValue,
+        &mut dyn ExecutionContext<BoaTypes>,
+    ) -> Completion<JsValue, BoaTypes>;
+
+    fn call_argument(
+        args: &[JsValue],
+        this: JsValue,
+        ec: &mut dyn ExecutionContext<BoaTypes>,
+    ) -> Completion<JsValue, BoaTypes> {
+        let callback = args[0].as_object().expect("a function argument");
+        EcmascriptHost::call(ec, &callback, &this, &[])
+    }
+
+    #[track_caller]
+    fn assert_uncatchable(engine: &mut BoaContext, source: &str, expected: RuntimeLimitError) {
+        let source = format!(
+            "globalThis.handled = false;
+             try {{ {source} }} catch {{ handled = true }} finally {{ handled = true }}"
+        );
+        let error = engine
+            .context
+            .eval(boa_engine::Source::from_bytes(&source))
+            .expect_err("the limit ends the script");
+        assert_eq!(error.as_engine(), Some(&EngineError::from(expected)));
+        let handled = ExecutionContext::evaluate_script(engine, "handled").expect("script runs");
+        assert_eq!(handled, JsValue::from(false));
+    }
+
+    #[test]
+    fn runtime_limits_stay_uncatchable_through_host_callbacks() {
+        let mut engine = engine_with_limits("call", call_argument);
+        assert_uncatchable(
+            &mut engine,
+            "call(() => { while (true) {} })",
+            RuntimeLimitError::LoopIteration,
+        );
+        assert_uncatchable(
+            &mut engine,
+            "call(function recurse() { recurse() })",
+            RuntimeLimitError::Recursion,
+        );
+        // The limit crosses two host callbacks, each inside a `try`.
+        assert_uncatchable(
+            &mut engine,
+            "call(() => { try { call(() => { while (true) {} }) } catch { handled = true } })",
+            RuntimeLimitError::LoopIteration,
+        );
+    }
+
+    #[test]
+    fn runtime_limits_stay_uncatchable_through_conversions() {
+        let mut engine = engine_with_limits("toNumber", |args, _this, ec| {
+            let number = ec.to_number(args[0].clone())?;
+            Ok(ec.value_from_number(number))
+        });
+        assert_uncatchable(
+            &mut engine,
+            "toNumber({ valueOf() { while (true) {} } })",
+            RuntimeLimitError::LoopIteration,
+        );
+    }
+
+    #[test]
+    fn runtime_limit_in_iterator_return_replaces_a_catchable_error() {
+        let mut engine = engine_with_limits("close", |args, _this, ec| {
+            let iterator = ec.get_iterator(args[0].clone(), IteratorKind::Sync, None)?;
+            let error = ec.new_type_error("catchable");
+            ec.iterator_close(iterator, Err(error))
+        });
+        assert_uncatchable(
+            &mut engine,
+            "close({
+                [Symbol.iterator]() { return this },
+                next() {},
+                return() { while (true) {} },
+            })",
+            RuntimeLimitError::LoopIteration,
+        );
+    }
+
+    #[test]
+    fn runtime_limit_skips_iterator_return() {
+        let mut engine = engine_with_limits("close", |args, this, ec| {
+            let iterator = ec.get_iterator(args[0].clone(), IteratorKind::Sync, None)?;
+            let completion = call_argument(&args[1..], this, ec);
+            ec.iterator_close(iterator, completion)
+        });
+        assert_uncatchable(
+            &mut engine,
+            "close({
+                [Symbol.iterator]() { return this },
+                next() {},
+                return() { handled = true; return {} },
+            }, () => { while (true) {} })",
+            RuntimeLimitError::LoopIteration,
+        );
+    }
+
+    #[test]
+    fn exceptions_stay_catchable_through_host_callbacks() {
+        let mut engine = engine_with_limits("call", call_argument);
+        let caught = ExecutionContext::evaluate_script(
+            &mut engine,
+            "const error = new Error('thrown');
+                 let caught;
+                 try { call(() => { throw error }) } catch (e) { caught = e }
+                 caught === error",
+        )
+        .expect("the exception is caught");
+        assert_eq!(caught, JsValue::from(true));
+    }
+
+    #[test]
+    fn host_can_read_the_message_of_an_uncatchable_error() {
+        let mut engine = engine_with_limits("call", call_argument);
+        let error =
+            ExecutionContext::evaluate_script(&mut engine, "call(() => { while (true) {} })")
+                .expect_err("the limit ends the script");
+        let message = engine.to_js_string(error).expect("the error is printable");
+        assert!(
+            message
+                .to_std_string_escaped()
+                .contains("maximum number of iteration loops")
         );
     }
 }
