@@ -2,7 +2,7 @@
 
 The default engine: `rusty_v8` 150.1.0, on x86_64 and aarch64 macOS, Linux
 (glibc) and Windows (MSVC), the desktop targets `rusty_v8` publishes prebuilt
-archives for. `.github/workflows/v8.yml` tests all six. The backend
+archives for. The backend
 integrates with cppgc (the unified heap) so platform objects, their `GcCell`
 fields, and JS edges are collected in one pass.
 
