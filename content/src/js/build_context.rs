@@ -100,7 +100,7 @@ fn build_context_inner(
     Ok(engine)
 }
 
-#[cfg(v8_backend)]
+#[cfg(not(boa_backend))]
 fn build_realm_inner(
     engine: &mut Engine,
     document: Rc<RefCell<BaseDocument>>,

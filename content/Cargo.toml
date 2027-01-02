@@ -6,7 +6,7 @@ publish = false
 autobins = false
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(boa_backend)', 'cfg(v8_backend)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(boa_backend)', 'cfg(v8_backend)', 'cfg(quickjs_backend)'] }
 
 [features]
 default = ["media", "v8"]
@@ -16,6 +16,7 @@ media = []
 # Boa available by passing --no-default-features --features boa,media.
 boa = ["js_engine/boa", "dep:boa_engine", "dep:boa_gc"]
 v8 = ["js_engine/v8"]
+quickjs = ["js_engine/quickjs"]
 
 # Optional WebAssembly support (only meaningful with `boa` backend).
 wasm = ["dep:wasmtime"]

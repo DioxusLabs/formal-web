@@ -38,7 +38,7 @@ where
     )
 }
 
-#[cfg(v8_backend)]
+#[cfg(any(v8_backend, quickjs_backend))]
 /// The function-pointer shape of a builtin with traced captures.
 pub(crate) type BuiltinBehaviourWithCaptures<T, C> = fn(
     &[<T as JsTypes>::JsValue],
@@ -61,6 +61,29 @@ where
     C: js_engine::gc::Trace + 'static,
 {
     js_engine::v8::create_builtin_fn_with_captures(
+        ec,
+        captures,
+        behaviour,
+        length,
+        name,
+        is_constructor,
+    )
+}
+
+#[cfg(quickjs_backend)]
+pub(crate) fn create_builtin_fn_with_traced_captures<T, C>(
+    ec: &mut dyn ExecutionContext<T>,
+    captures: C,
+    behaviour: BuiltinBehaviourWithCaptures<T, C>,
+    length: u32,
+    name: T::PropertyKey,
+    is_constructor: bool,
+) -> T::Function
+where
+    T: JsTypes + JsTypesWithRealm,
+    C: js_engine::gc::Trace + 'static,
+{
+    js_engine::quickjs::create_builtin_fn_with_captures(
         ec,
         captures,
         behaviour,

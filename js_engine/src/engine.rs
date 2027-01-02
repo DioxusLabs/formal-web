@@ -1171,3 +1171,10 @@ where
 pub fn create_engine() -> Result<crate::v8::V8Engine, String> {
     Ok(crate::v8::V8Engine::new())
 }
+
+/// Create a new engine with a realm whose global object is prepared for
+/// platform-data association.
+#[cfg(feature = "quickjs")]
+pub fn create_engine() -> Result<crate::quickjs::QjsEngine, String> {
+    Ok(crate::quickjs::QjsEngine::new())
+}

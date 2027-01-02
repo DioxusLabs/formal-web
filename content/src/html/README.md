@@ -365,7 +365,7 @@ process yet; the domain methods (`Window::name_value`, `opener_value`,
 `closed_value`, `close`) return placeholder values with `// Note:`
 annotations until that state is sent to the content process or forwarded.
 
-**6. Node wrappers of attached nodes are collectable on V8.**  The node-wrapper
+**6. Node wrappers of attached nodes are collectable on V8 and QuickJS.**  The node-wrapper
 cache stores a weak reflector, and nothing else keeps the wrapper of a node in
 the document alive, so a collection drops the event listeners and script
 properties of an element that script holds no reference to.  On Boa the cache

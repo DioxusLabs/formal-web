@@ -1,13 +1,14 @@
 fn main() {
     let has_boa = std::env::var("CARGO_FEATURE_BOA").is_ok();
     let has_v8 = std::env::var("CARGO_FEATURE_V8").is_ok();
-    let enabled_backend_count = [has_boa, has_v8]
+    let has_quickjs = std::env::var("CARGO_FEATURE_QUICKJS").is_ok();
+    let enabled_backend_count = [has_boa, has_v8, has_quickjs]
         .into_iter()
         .filter(|enabled| *enabled)
         .count();
 
     if enabled_backend_count != 1 {
-        panic!("exactly one of `boa` or `v8` must be enabled");
+        panic!("exactly one of `boa`, `v8` or `quickjs` must be enabled");
     }
 
     if has_v8 {

@@ -565,3 +565,66 @@ pub fn gc_struct_v8(_attr: TokenStream, item: TokenStream) -> TokenStream {
         .into(),
     }
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// QuickJS backend — cycle-collector tracing
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// QuickJS backend: `#[gc_struct]` types implement a field-walking `Trace` and
+/// the `Finalize` marker. The trace statements are the ones `gc_struct_v8`
+/// generates.
+#[proc_macro_attribute]
+pub fn gc_struct_quickjs(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let mut input = parse_macro_input!(item as Item);
+    let (ident, generics, traced_types, body) = match &mut input {
+        Item::Struct(item) => {
+            let (statements, ..) = v8_struct_trace_body(&item.fields);
+            let traced_types = v8_traced_field_types(&item.fields);
+            strip_ignore_trace(&mut item.fields);
+            (
+                item.ident.clone(),
+                item.generics.clone(),
+                traced_types,
+                quote! { #(#statements)* },
+            )
+        }
+        Item::Enum(item) => {
+            let (arms, ..) = v8_enum_trace_body(item);
+            let mut traced_types = Vec::new();
+            for variant in &mut item.variants {
+                traced_types.extend(v8_traced_field_types(&variant.fields));
+                strip_ignore_trace(&mut variant.fields);
+            }
+            (
+                item.ident.clone(),
+                item.generics.clone(),
+                traced_types,
+                quote! { match self { #(#arms)* } },
+            )
+        }
+        _ => {
+            return syn::Error::new_spanned(
+                &input,
+                "#[gc_struct] can only be applied to structs and enums",
+            )
+            .to_compile_error()
+            .into();
+        }
+    };
+    let (impl_generics, ty_generics, _) = generics.split_for_impl();
+    let where_clause = v8_traced_where_clause(&generics, &traced_types);
+    quote! {
+        #[derive(Clone)]
+        #input
+
+        impl #impl_generics ::js_engine::gc::Finalize for #ident #ty_generics #where_clause {}
+
+        // SAFETY: the generated statements visit each traced field once.
+        unsafe impl #impl_generics ::js_engine::gc::Trace for #ident #ty_generics #where_clause {
+            unsafe fn trace(&self, visitor: &mut ::js_engine::quickjs::Tracer) {
+                #body
+            }
+        }
+    }
+    .into()
+}

@@ -46,6 +46,7 @@ root either way).
 |---|---|---|
 | `v8` | V8 150.1.0 through `rusty_v8` (macOS arm64) | **default** |
 | `boa` | Boa (git dep) | opt-in |
+| `quickjs` | QuickJS-ng 0.18.0 through `rquickjs-sys` | opt-in |
 
 Exactly one engine feature must be active. The `wasm` feature (the
 Wasmtime-based WebAssembly implementation) only applies to the Boa backend
@@ -56,4 +57,5 @@ natively.
 
 - [`src/v8/README.md`](src/v8/README.md) — V8 backend design (cppgc tracing), build commands, remaining work
 - [`src/boa/README.md`](src/boa/README.md) — Boa backend build commands, known gaps
+- [`src/quickjs/README.md`](src/quickjs/README.md) — QuickJS backend design (reference counts, cycle tracing), known gaps
 - [`src/jsc/README.md`](src/jsc/README.md) — why the JavaScriptCore backend was removed

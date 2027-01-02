@@ -22,6 +22,8 @@ use crate::{ExecutionContext, JsTypes, JsTypesWithRealm};
 
 #[cfg(feature = "boa")]
 use crate::boa::BoaTypes;
+#[cfg(feature = "quickjs")]
+use crate::quickjs::QjsTypes;
 #[cfg(feature = "v8")]
 use crate::v8::V8Types;
 
@@ -76,6 +78,24 @@ pub unsafe trait Trace {
 
 #[cfg(feature = "boa")]
 pub unsafe trait Trace: boa_gc::Trace {}
+
+/// Marker trait: declares that a Rust structure participates in the GC
+/// reachability graph.
+///
+/// # Safety
+///
+/// Implementations must report each reference the value owns at most once per
+/// call. An unreported reference keeps its referent alive.
+#[cfg(feature = "quickjs")]
+pub unsafe trait Trace {
+    /// Report every QuickJS reference this value owns.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at most once per collector pass, by the heap object that
+    /// owns this value.
+    unsafe fn trace(&self, tracer: &mut crate::quickjs::Tracer);
+}
 
 /// Lifecycle hook executed when the host engine reclaims the object's backing
 /// memory.
@@ -275,6 +295,9 @@ mod v8_platform_data {
         }
     }
 }
+
+#[cfg(feature = "quickjs")]
+pub use crate::quickjs::{PlatformData, PlatformDataMut};
 
 #[cfg(feature = "boa")]
 pub use boa_platform_data::*;
@@ -706,6 +729,72 @@ mod v8_cells {
     pub type GcRefMut<'a, T> = V8GcRefMut<'a, T>;
 }
 
+// ── QuickJS backend ────────────────────────────────────────────────────────
+//
+// `GcCell<T>` is a handle to an object on the QuickJS heap whose class traces
+// the contents. The execution context is used for allocation only.
+#[cfg(feature = "quickjs")]
+pub use crate::quickjs::QjsCell as GcCell;
+#[cfg(feature = "quickjs")]
+pub type GcRef<'a, T> = std::cell::Ref<'a, T>;
+#[cfg(feature = "quickjs")]
+pub type GcRefMut<'a, T> = std::cell::RefMut<'a, T>;
+
+/// Construct a [`GcCell`] with the given value.
+#[cfg(feature = "quickjs")]
+pub fn gc_cell_new<T: Trace + 'static>(
+    value: T,
+    ec: &mut dyn ExecutionContext<QjsTypes>,
+) -> GcCell<T> {
+    crate::quickjs::cell_new(value, ec)
+}
+
+/// Compare two [`GcCell`] references for pointer equality.
+#[cfg(feature = "quickjs")]
+pub fn gc_cell_ptr_eq<T: Trace + 'static>(a: &GcCell<T>, b: &GcCell<T>) -> bool {
+    a.ptr_eq(b)
+}
+
+/// Convert rooted handles in `value` into cppgc edges (no-op on QuickJS, where
+/// one reference serves as both).
+#[cfg(feature = "quickjs")]
+pub fn store_traced<T: Trace>(_value: &mut T, _ec: &mut dyn ExecutionContext<QjsTypes>) {}
+
+/// Root the cppgc edges in `value` (no-op on QuickJS, where one reference
+/// serves as both).
+#[cfg(feature = "quickjs")]
+pub fn make_strong_traced<T: Trace>(_value: &mut T, _ec: &mut dyn ExecutionContext<QjsTypes>) {}
+
+/// Associate Rust platform data with an existing JS object (e.g. the Window
+/// platform object with the realm's global object).
+#[cfg(feature = "quickjs")]
+pub fn associate_existing_object<D>(
+    ec: &mut dyn ExecutionContext<QjsTypes>,
+    object: &<QjsTypes as JsTypes>::JsObject,
+    data: D,
+) where
+    D: 'static + Trace + Finalize,
+{
+    crate::quickjs::associate_existing_object(ec, object, data);
+}
+
+/// Create a JS object with the given prototype that owns traced platform data.
+#[cfg(feature = "quickjs")]
+pub fn create_platform_object<Ty, D>(
+    ec: &mut dyn ExecutionContext<Ty>,
+    prototype: &Ty::JsObject,
+    data: D,
+) -> Ty::JsObject
+where
+    Ty: JsTypes + JsTypesWithRealm,
+    D: 'static + Trace + Finalize,
+{
+    ec.create_object_with_any(
+        prototype.clone(),
+        Box::new(crate::quickjs::TracedData::new(data)),
+    )
+}
+
 /// Convert rooted handles in `value` into cppgc edges, so a value that has
 /// been mutated in Rust memory and is about to be written back into traced
 /// storage satisfies the store invariant.
@@ -744,7 +833,9 @@ pub fn make_strong_traced<T: Trace>(_value: &mut T, _ec: &mut dyn ExecutionConte
 
 /// Store host-defined data whose values participate in the engine's
 /// reachability graph.
-#[cfg(feature = "v8")]
+///
+/// Note: on QuickJS the data roots its values until the realm is closed.
+#[cfg(any(feature = "v8", feature = "quickjs"))]
 pub fn store_host_any_traced<Ty, D>(
     ec: &mut dyn ExecutionContext<Ty>,
     id: std::any::TypeId,

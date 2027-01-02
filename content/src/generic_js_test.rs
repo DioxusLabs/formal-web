@@ -751,6 +751,19 @@ mod tests {
         engine
     }
 
+    #[cfg(quickjs_backend)]
+    fn setup() -> js_engine::quickjs::QjsEngine {
+        use crate::webidl::bindings::{initialize_registry, interface::register_interface_spec};
+        let mut engine = js_engine::quickjs::QjsEngine::new();
+        initialize_registry::<TestTypes>(&mut engine);
+        register_interface_spec::<TestTypes, TestWidget, _>(&mut engine)
+            .expect("register TestWidget on QuickJS");
+        register_interface_spec::<TestTypes, TestButton, _>(&mut engine)
+            .expect("register TestButton on QuickJS");
+        wire_test_interface_prototypes(&mut engine);
+        engine
+    }
+
     /// Create a TestWidget platform object, delegating to the cfg-gated
     /// `create_test_widget` helper.
     fn create_widget(widget: TestWidget, ec: &mut dyn ExecutionContext<TestTypes>) -> JsObject {
@@ -937,7 +950,7 @@ mod tests {
         );
     }
 
-    #[cfg(v8_backend)]
+    #[cfg(any(v8_backend, quickjs_backend))]
     #[test]
     #[ignore = "S2: a clone taken through borrow() is not rooted; reading it after the cell is cleared and a collection runs segfaults"]
     fn edge_clone_taken_with_borrow_survives_collection_after_the_cell_is_cleared() {
@@ -960,7 +973,7 @@ mod tests {
         assert_eq!(TestTypes::value_as_number(&value), Some(77.0));
     }
 
-    #[cfg(v8_backend)]
+    #[cfg(any(v8_backend, quickjs_backend))]
     #[test]
     fn stream_chunk_survives_collection_during_pull() {
         let mut settings = production_settings();
@@ -1087,7 +1100,7 @@ mod tests {
         );
     }
 
-    #[cfg(v8_backend)]
+    #[cfg(any(v8_backend, quickjs_backend))]
     #[test]
     fn page_script_cannot_see_gc() {
         let mut settings = production_settings();
@@ -1097,7 +1110,7 @@ mod tests {
         );
     }
 
-    #[cfg(v8_backend)]
+    #[cfg(any(v8_backend, quickjs_backend))]
     #[test]
     fn to_length_ignores_patched_math_trunc() {
         let mut engine = setup();
@@ -1106,7 +1119,7 @@ mod tests {
         assert_eq!(engine.to_length(thousand).expect("ToLength succeeds"), 1000);
     }
 
-    #[cfg(v8_backend)]
+    #[cfg(any(v8_backend, quickjs_backend))]
     #[test]
     fn map_entries_ignore_patched_array_from() {
         let mut engine = setup();
@@ -1122,7 +1135,7 @@ mod tests {
         );
     }
 
-    #[cfg(v8_backend)]
+    #[cfg(any(v8_backend, quickjs_backend))]
     #[test]
     fn to_int16_ignores_replaced_typed_array_constructor() {
         let mut engine = setup();
@@ -1134,7 +1147,7 @@ mod tests {
         assert_eq!(engine.to_int16(five).expect("ToInt16 succeeds"), 5);
     }
 
-    #[cfg(v8_backend)]
+    #[cfg(any(v8_backend, quickjs_backend))]
     #[test]
     fn promise_resolve_ignores_patched_promise_resolve() {
         let mut engine = setup();
@@ -1175,7 +1188,7 @@ mod tests {
         );
     }
 
-    #[cfg(v8_backend)]
+    #[cfg(any(v8_backend, quickjs_backend))]
     #[test]
     fn returning_a_number_object_does_not_call_value_of() {
         let mut engine = setup();
@@ -1187,7 +1200,7 @@ mod tests {
         assert_eq!(evaluate_to_string(&mut engine, "String(calls)"), "0");
     }
 
-    #[cfg(v8_backend)]
+    #[cfg(any(v8_backend, quickjs_backend))]
     #[test]
     fn returning_a_callable_proxy_does_not_run_its_traps() {
         let mut engine = setup();
@@ -1324,7 +1337,7 @@ mod tests {
         assert!(clone_value(&mut engine, input).is_ok());
     }
 
-    #[cfg(v8_backend)]
+    #[cfg(any(v8_backend, quickjs_backend))]
     #[test]
     fn object_identity_holds_between_a_root_handle_and_an_edge_clone() {
         let mut engine = setup();
@@ -1343,7 +1356,7 @@ mod tests {
         );
     }
 
-    #[cfg(v8_backend)]
+    #[cfg(any(v8_backend, quickjs_backend))]
     #[test]
     fn readable_stream_construction_ignores_patched_promise_resolve() {
         let mut settings = production_settings();
@@ -1483,7 +1496,7 @@ mod tests {
         assert!(engine.is_detached_buffer(&buffer));
     }
 
-    #[cfg(v8_backend)]
+    #[cfg(any(v8_backend, quickjs_backend))]
     #[test]
     fn is_detached_buffer_after_script_detach() {
         let mut engine = setup();
@@ -1577,7 +1590,7 @@ mod tests {
         assert_eq!(collected.get(), 2);
     }
 
-    #[cfg(v8_backend)]
+    #[cfg(any(v8_backend, quickjs_backend))]
     #[test]
     fn detached_element_wrapper_is_collected() {
         let mut settings = production_settings();
@@ -1648,7 +1661,7 @@ mod tests {
         );
     }
 
-    #[cfg(v8_backend)]
+    #[cfg(any(v8_backend, quickjs_backend))]
     #[test]
     fn native_callback_panic_becomes_a_script_exception() {
         let mut engine = setup();
