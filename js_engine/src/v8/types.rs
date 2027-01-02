@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use rusty_v8 as v8;
 
+use super::modules::V8Module;
 use crate::TypedArrayElementType;
 use crate::v8_gc::{Traced, Visitor};
 use crate::{JsTypes, JsTypesWithRealm};
@@ -882,4 +883,5 @@ impl JsTypes for V8Types {
 
 impl JsTypesWithRealm for V8Types {
     type Realm = V8Realm;
+    type Module = V8Module;
 }

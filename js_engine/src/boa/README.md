@@ -43,7 +43,11 @@ full spec algorithm, plus the one generic operation Boa cannot express:
 - `species_constructor` always returns the default constructor.
 - `is_fixed_length_array_buffer` is always true (resizable ArrayBuffers are
   not supported).
-- `set_host_hooks` is a no-op (host hooks are set on the `ContextBuilder`).
+- `set_host_hooks` only installs `load_imported_module`; Boa takes its other
+  host hooks from the `ContextBuilder`.
+- Modules load only in a context built with `context_builder()`, so a context
+  passed to `BoaContext::from_context` must come from it.
+- `import.meta` has no properties.
 
 `JsTypesGcExt::Reflector` for Boa is a `WeakJsObject`.  The `on_collect`
 callback of `create_reflector_with_finalizer` is stored in the wrapper's
