@@ -2,6 +2,7 @@
 name = "js_engine"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 publish = false
 description = "ECMA-262 abstract operation trait — pure type vocabulary and engine abstraction."
 
