@@ -14,13 +14,16 @@ use std::sync::{Arc, Once};
 use log::error;
 use rusty_v8 as v8;
 
+use crate::engine::LoadImportedModuleHook;
 use crate::enums::{
     IntegrityLevel, IteratorKind, PromiseState, SharedMemoryOrder, TypedArrayElementType,
 };
 use crate::fatal_invariant;
 use crate::gc::{JsTypesGcExt, PlatformData, PlatformDataMut, Trace};
+use crate::modules::load_dynamic_import;
 use crate::records::{
-    IteratorRecord, ModuleRequest, PromiseCapability, PromiseResolvers, RealmIntrinsics,
+    IteratorRecord, ModuleReferrer, ModuleRequest, PromiseCapability, PromiseResolvers,
+    RealmIntrinsics,
 };
 use crate::{
     Completion, EcmascriptHost, ExecutionContext, HostHooks, JsEngine, JsTypes, JsTypesWithRealm,
@@ -28,10 +31,11 @@ use crate::{
 };
 
 use super::gc::V8PlatformData;
+use super::modules::{LoadedModules, ModuleRecord, RealmModules, RequestKey};
 use super::types::{CachedPrimitive, ObjectProfile, V8ArrayBufferState, V8Handle};
 use super::{
-    V8ArrayBuffer, V8BigInt, V8Constructor, V8DataView, V8Function, V8Generator, V8Map, V8Object,
-    V8Promise, V8PropertyKey, V8Realm, V8Set, V8SharedArrayBuffer, V8String, V8Symbol,
+    V8ArrayBuffer, V8BigInt, V8Constructor, V8DataView, V8Function, V8Generator, V8Map, V8Module,
+    V8Object, V8Promise, V8PropertyKey, V8Realm, V8Set, V8SharedArrayBuffer, V8String, V8Symbol,
     V8TypedArray, V8Types, V8Value,
 };
 
@@ -196,7 +200,7 @@ impl DerefMut for RealmHostDataMut<'_> {
 }
 
 #[derive(Clone)]
-struct V8RealmState {
+pub(super) struct V8RealmState {
     realm: V8Realm,
     realm_global: RefCell<V8Object>,
     // RefCell so realm initialization can populate the fields through a
@@ -210,6 +214,7 @@ struct V8RealmState {
     // ...) invoke these captured functions so page code overwriting the
     // realm's globals cannot change their ECMA-262 semantics.
     captured: RefCell<Option<CapturedIntrinsics>>,
+    modules: RefCell<RealmModules>,
 }
 
 /// Realm-bound builtin functions captured at realm creation, used by the
@@ -314,6 +319,7 @@ impl SharedIsolate {
         );
         let mut isolate = v8::Isolate::new(v8::CreateParams::default().cpp_heap(heap));
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+        isolate.set_host_import_module_dynamically_callback(import_module_dynamically);
         let microtask_queue = v8::MicrotaskQueue::new(&mut isolate, v8::MicrotasksPolicy::Explicit);
         let gc_epoch = Box::new(Cell::new(0u64));
         // A full collection bumps the epoch, so a `V8Handle::Edge` can tell
@@ -1201,115 +1207,168 @@ fn native_callback(
     }
 }
 
+fn throw_type_error(scope: &v8::PinScope<'_, '_>, message: &str) {
+    let message = v8::String::new(scope, message).unwrap_or_else(|| v8::String::empty(scope));
+    let exception = v8::Exception::type_error(scope, message);
+    scope.throw_exception(exception);
+}
+
+/// The attributes in an array that holds a key, a value and `stride - 2` other
+/// items for each of them.
+fn read_import_attributes(
+    scope: &mut v8::PinScope<'_, '_>,
+    isolate_id: u64,
+    attributes: v8::Local<'_, v8::FixedArray>,
+    stride: usize,
+) -> Vec<(V8String, V8Value)> {
+    (0..attributes.length() / stride)
+        .filter_map(|attribute| {
+            let key = attributes.get(scope, attribute * stride)?;
+            let value = attributes.get(scope, attribute * stride + 1)?;
+            let key = v8::Local::<v8::String>::try_from(key).ok()?;
+            let value = v8::Local::<v8::Value>::try_from(value).ok()?;
+            let key = V8String {
+                value: None,
+                utf16: cache_string(scope, &key),
+            };
+            Some((key, wrap_local_value(scope, isolate_id, value)))
+        })
+        .collect()
+}
+
+/// The items V8 stores for each attribute of a static import: the key, the
+/// value and the source offset.
+const STATIC_ATTRIBUTE_STRIDE: usize = 3;
+
+/// The items V8 stores for each attribute of an `import()` call: the key and
+/// the value.
+const DYNAMIC_ATTRIBUTE_STRIDE: usize = 2;
+
 fn resolve_module_import<'scope>(
     context: v8::Local<'scope, v8::Context>,
     specifier: v8::Local<'scope, v8::String>,
     import_attributes: v8::Local<'scope, v8::FixedArray>,
-    _referrer: v8::Local<'scope, v8::Module>,
+    referrer: v8::Local<'scope, v8::Module>,
 ) -> Option<v8::Local<'scope, v8::Module>> {
     // SAFETY: V8 invokes module-resolution callbacks with the entered context
     // and no Rust handle scope. rusty_v8 requires CallbackScope only at this
     // callback boundary; the scope is pinned for its full use below.
     v8::callback_scope!(unsafe scope, context);
 
+    let Some(engine) = current_engine_handle() else {
+        throw_type_error(scope, "module resolution entered without an active engine");
+        return None;
+    };
+    let request = ModuleRequest {
+        specifier: V8String {
+            value: None,
+            utf16: cache_string(scope, &specifier),
+        },
+        attributes: read_import_attributes(
+            scope,
+            engine.isolate_id,
+            import_attributes,
+            STATIC_ATTRIBUTE_STRIDE,
+        ),
+    };
+    let realm = V8Realm {
+        isolate_id: engine.isolate_id,
+        context: v8::Global::new(scope, context),
+    };
+    let module = engine.state_for_realm(&realm).and_then(|state| {
+        let modules = state.modules.borrow();
+        let record = modules.find(referrer)?;
+        record.loaded.get(&RequestKey::from(&request)).cloned()
+    });
+    match module.and_then(|module| module_handle(&module)) {
+        Some(module) => Some(v8::Local::new(scope, &module)),
+        None => {
+            throw_type_error(scope, "a requested module is not loaded");
+            None
+        }
+    }
+}
+
+/// The handle of `module`, unless its realm is gone.
+fn module_handle(module: &V8Module) -> Option<v8::Global<v8::Module>> {
+    let state = module.realm_state.upgrade()?;
+    let modules = state.modules.borrow();
+    Some(modules.records.get(module.index)?.module.clone())
+}
+
+/// The V8 callback for an `import()` call.
+fn import_module_dynamically<'scope>(
+    scope: &mut v8::PinScope<'scope, '_>,
+    host_defined_options: v8::Local<'scope, v8::Data>,
+    _resource_name: v8::Local<'scope, v8::Value>,
+    specifier: v8::Local<'scope, v8::String>,
+    import_attributes: v8::Local<'scope, v8::FixedArray>,
+) -> Option<v8::Local<'scope, v8::Promise>> {
     let Some(mut engine) = current_engine_handle() else {
-        let message = v8::String::new(scope, "module resolution entered without an active engine")
-            .expect("static module error allocation failed");
-        let exception = v8::Exception::type_error(scope, message);
-        scope.throw_exception(exception);
+        throw_type_error(scope, "`import()` was called without an active engine");
         return None;
     };
-
-    if engine.host_hooks.borrow().load_imported_module.is_none() {
-        let message = v8::String::new(scope, "module imports are not enabled for the V8 backend")
-            .expect("static module error allocation failed");
-        let exception = v8::Exception::type_error(scope, message);
-        scope.throw_exception(exception);
+    let isolate_id = engine.isolate_id;
+    let context = scope.get_current_context();
+    let realm = V8Realm {
+        isolate_id,
+        context: v8::Global::new(scope, context),
+    };
+    let Some(realm_state) = engine.state_for_realm(&realm) else {
+        throw_type_error(scope, "the realm of the `import()` call no longer exists");
         return None;
-    }
+    };
+    // `parse_module` stores the index of a module in its host-defined options;
+    // those of a classic script are empty.
+    let module_index = v8::Local::<v8::FixedArray>::try_from(host_defined_options)
+        .ok()
+        .and_then(|options| options.get(scope, 0))
+        .and_then(|index| v8::Local::<v8::Value>::try_from(index).ok())
+        .and_then(|index| index.uint32_value(scope));
+    let referrer = match module_index {
+        Some(index) => ModuleReferrer::Module(V8Module {
+            isolate_id,
+            realm_state: Rc::downgrade(&realm_state),
+            index: index as usize,
+        }),
+        None => ModuleReferrer::Realm(realm),
+    };
+    let request = ModuleRequest {
+        specifier: V8String {
+            value: None,
+            utf16: cache_string(scope, &specifier),
+        },
+        attributes: read_import_attributes(
+            scope,
+            isolate_id,
+            import_attributes,
+            DYNAMIC_ATTRIBUTE_STRIDE,
+        ),
+    };
+    engine.realm_state = realm_state;
 
-    let _current_callback_scope = CurrentCallbackScopeGuard::enter(scope, engine.isolate_id);
-
-    let specifier_string = V8String {
-        value: None,
-        utf16: cache_string(scope, &specifier),
-    };
-    let mut attributes = Vec::new();
-    for index in 0..import_attributes.length() / 2 {
-        if let (Some(key), Some(value)) = (
-            import_attributes.get(scope, index * 2),
-            import_attributes.get(scope, index * 2 + 1),
-        ) && let Ok(key) = v8::Local::<v8::String>::try_from(key)
-            && let Ok(value) = v8::Local::<v8::Value>::try_from(value)
-        {
-            attributes.push((
-                V8String {
-                    value: None,
-                    utf16: cache_string(scope, &key),
-                },
-                wrap_local_value(scope, engine.isolate_id, value),
-            ));
+    let _current_callback_scope = CurrentCallbackScopeGuard::enter(scope, isolate_id);
+    // `catch_unwind` prevents a panic in the host's hook from crossing V8's
+    // callback boundary.
+    let completion = catch_unwind(AssertUnwindSafe(|| {
+        let (promise, resolvers) = engine.new_promise_pending()?;
+        load_dynamic_import(&mut engine, referrer, request, resolvers)?;
+        Ok(promise)
+    }))
+    .unwrap_or_else(|_| {
+        error!("load_imported_module hook panicked during `import()`");
+        Err(engine.new_type_error("module import hook panicked"))
+    });
+    let result = completion.and_then(|promise| local_value(scope, isolate_id, &promise));
+    match result {
+        Ok(promise) => v8::Local::<v8::Promise>::try_from(promise).ok(),
+        Err(exception) => {
+            if let Ok(exception) = local_value(scope, isolate_id, &exception) {
+                scope.throw_exception(exception);
+            }
+            None
         }
     }
-    let module_request = ModuleRequest {
-        specifier: specifier_string,
-        attributes,
-    };
-    let realm = engine.realm_state.realm.clone();
-    let constructor = engine.realm_intrinsics(&realm).promise;
-    let capability = match catch_unwind(AssertUnwindSafe(|| {
-        engine.new_promise_capability(constructor)
-    })) {
-        Ok(Ok(capability)) => capability,
-        Ok(Err(error)) => {
-            error!(
-                "module resolver failed to create the load capability: {}",
-                error.display()
-            );
-            let message = v8::String::new(scope, "module load capability creation failed")
-                .expect("static module error allocation failed");
-            let exception = v8::Exception::type_error(scope, message);
-            scope.throw_exception(exception);
-            return None;
-        }
-        Err(_panic) => {
-            let message = v8::String::new(scope, "module load capability creation panicked")
-                .expect("static module error allocation failed");
-            let exception = v8::Exception::type_error(scope, message);
-            scope.throw_exception(exception);
-            return None;
-        }
-    };
-    let load_imported_module = engine.host_hooks.borrow().load_imported_module.clone();
-    if let Some(hook) = load_imported_module {
-        // The hook is embedder-supplied Rust code invoked from inside a
-        // callback V8's module resolver calls synchronously; like the
-        // capability creation above and `native_callback`, it must not
-        // unwind across the V8 C++ boundary, so a panic is converted into
-        // a thrown TypeError.
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            hook(module_request, capability);
-        }));
-        if result.is_err() {
-            error!("load_imported_module hook panicked during module resolution");
-            let message = v8::String::new(scope, "module import hook panicked")
-                .expect("static module error allocation failed");
-            let exception = v8::Exception::type_error(scope, message);
-            scope.throw_exception(exception);
-            return None;
-        }
-    }
-    // V8's module resolver is synchronous, while host module loading
-    // resolves its promise capability asynchronously, so no Module can be
-    // produced here; instantiation fails after the hook has been invoked.
-    let message = v8::String::new(
-        scope,
-        "host module loading is asynchronous; the V8 backend cannot instantiate imported modules",
-    )
-    .expect("static module error allocation failed");
-    let exception = v8::Exception::type_error(scope, message);
-    scope.throw_exception(exception);
-    None
 }
 
 impl V8Engine {
@@ -1385,6 +1444,7 @@ impl V8Engine {
             intrinsics: RefCell::new(None),
             host_data_holder: RefCell::new(None),
             captured: RefCell::new(None),
+            modules: RefCell::default(),
         });
         let mut engine = Self {
             isolate_id,
@@ -1549,6 +1609,61 @@ impl V8Engine {
             .iter()
             .filter_map(RcWeak::upgrade)
             .find(|state| state.realm.context == realm.context)
+    }
+
+    /// The realm and handle of `module`.
+    fn module_parts(
+        &mut self,
+        module: &V8Module,
+    ) -> Completion<(V8Realm, v8::Global<v8::Module>), V8Types> {
+        if module.isolate_id != self.isolate_id {
+            return Err(self.new_type_error("module belongs to a different V8 isolate"));
+        }
+        module
+            .realm_state
+            .upgrade()
+            .map(|state| state.realm.clone())
+            .zip(module_handle(module))
+            .ok_or_else(|| self.new_type_error("the realm of the module no longer exists"))
+    }
+
+    /// [`Self::module_parts`] for operations that V8 aborts the process on
+    /// when the module is not linked.
+    fn linked_module_parts(
+        &mut self,
+        module: &V8Module,
+    ) -> Completion<(V8Realm, v8::Global<v8::Module>), V8Types> {
+        let (realm, module) = self.module_parts(module)?;
+        let status = v8_engine_scope_with_context!(scope, self, &realm.context, {
+            v8::Local::new(scope, &module).get_status()
+        });
+        match status {
+            v8::ModuleStatus::Uninstantiated | v8::ModuleStatus::Instantiating => {
+                Err(self.new_type_error("the module is not linked"))
+            }
+            _ => Ok((realm, module)),
+        }
+    }
+
+    fn with_loaded_modules<R>(
+        &self,
+        referrer: &ModuleReferrer<V8Types>,
+        operation: impl FnOnce(&mut LoadedModules) -> R,
+    ) -> Option<R> {
+        match referrer {
+            ModuleReferrer::Module(module) => {
+                let state = module.realm_state.upgrade()?;
+                let mut modules = state.modules.borrow_mut();
+                Some(operation(
+                    &mut modules.records.get_mut(module.index)?.loaded,
+                ))
+            }
+            ModuleReferrer::Realm(realm) => {
+                let state = self.state_for_realm(realm)?;
+                let mut modules = state.modules.borrow_mut();
+                Some(operation(&mut modules.loaded))
+            }
+        }
     }
 
     pub(crate) fn create_weak_object(&mut self, object: &V8Object) -> Rc<v8::Weak<v8::Object>> {
@@ -2069,6 +2184,7 @@ impl JsEngine<V8Types> for V8Engine {
             intrinsics: RefCell::new(None),
             host_data_holder: RefCell::new(None),
             captured: RefCell::new(None),
+            modules: RefCell::default(),
         });
         // A realm created through the generic API gets its own realm state,
         // intrinsics, and host-data holder, so `realm_intrinsics` and the
@@ -2129,66 +2245,6 @@ impl JsEngine<V8Types> for V8Engine {
                 return Err(caught!(try_catch, isolate_id, "script evaluation failed"));
             };
             Ok(wrap_local_value(try_catch, isolate_id, value))
-        })
-    }
-
-    fn evaluate_module(&mut self, source: &str, realm: &V8Realm) -> Completion<V8Object, V8Types> {
-        if realm.isolate_id != self.isolate_id {
-            return Err(self.new_type_error("realm belongs to a different V8 isolate"));
-        }
-        let _current_engine = CurrentEngineGuard::enter(self);
-        let isolate_id = self.isolate_id;
-        v8_engine_scope_with_context!(scope, self, &realm.context, {
-            v8::tc_scope!(let try_catch, scope);
-            let Some(source_string) = v8::String::new(try_catch, source) else {
-                return Err(caught_exception(
-                    try_catch,
-                    isolate_id,
-                    None,
-                    "module source allocation failed",
-                ));
-            };
-            // V8 requires the ScriptOrigin of a compiled module to carry the
-            // module flag.
-            let resource_name = v8::String::new(try_catch, "module")
-                .expect("static module resource name allocation failed");
-            let origin = v8::ScriptOrigin::new(
-                try_catch,
-                resource_name.into(),
-                0,
-                0,
-                false,
-                -1,
-                None,
-                false,
-                false,
-                true,
-                None,
-            );
-            let mut source = v8::script_compiler::Source::new(source_string, Some(&origin));
-            let Some(module) = v8::script_compiler::compile_module(try_catch, &mut source) else {
-                return Err(caught!(try_catch, isolate_id, "module compilation failed"));
-            };
-            if module.instantiate_module(try_catch, resolve_module_import) != Some(true) {
-                return Err(caught!(
-                    try_catch,
-                    isolate_id,
-                    "module instantiation failed"
-                ));
-            }
-            if module.evaluate(try_catch).is_none() {
-                return Err(caught!(try_catch, isolate_id, "module evaluation failed"));
-            }
-            let namespace = module.get_module_namespace();
-            let namespace = wrap_local_value(try_catch, isolate_id, namespace);
-            V8Types::value_as_object(&namespace).ok_or_else(|| {
-                caught_exception(
-                    try_catch,
-                    isolate_id,
-                    None,
-                    "module namespace is not an object",
-                )
-            })
         })
     }
 
@@ -5170,6 +5226,179 @@ impl ExecutionContext<V8Types> for V8Engine {
         JsEngine::evaluate_script(self, source, &realm)
     }
 
+    fn parse_module(
+        &mut self,
+        source: &str,
+        url: Option<&str>,
+        realm: &V8Realm,
+    ) -> Completion<V8Module, V8Types> {
+        let Some(state) = self.state_for_realm(realm) else {
+            return Err(self.new_type_error("the realm does not belong to this V8 isolate"));
+        };
+        let _current_engine = CurrentEngineGuard::enter(self);
+        let isolate_id = self.isolate_id;
+        v8_engine_scope_with_context!(scope, self, &realm.context, {
+            v8::tc_scope!(let try_catch, scope);
+            let source = v8::String::new(try_catch, source);
+            let resource_name = v8::String::new(try_catch, url.unwrap_or_default());
+            let (Some(source), Some(resource_name)) = (source, resource_name) else {
+                return Err(caught!(
+                    try_catch,
+                    isolate_id,
+                    "module source allocation failed"
+                ));
+            };
+            // Read by `import_module_dynamically`.
+            let host_defined_options = v8::PrimitiveArray::new(try_catch, 1);
+            let index = state.modules.borrow().records.len();
+            let index = u32::try_from(index).expect("a realm has fewer than 2^32 modules");
+            let index = v8::Integer::new_from_unsigned(try_catch, index);
+            host_defined_options.set(try_catch, 0, index.into());
+            // V8 requires the ScriptOrigin of a compiled module to carry the
+            // module flag.
+            let origin = v8::ScriptOrigin::new(
+                try_catch,
+                resource_name.into(),
+                0,
+                0,
+                false,
+                -1,
+                None,
+                false,
+                false,
+                true,
+                Some(host_defined_options.into()),
+            );
+            let mut source = v8::script_compiler::Source::new(source, Some(&origin));
+            let Some(module) = v8::script_compiler::compile_module(try_catch, &mut source) else {
+                return Err(caught!(try_catch, isolate_id, "module compilation failed"));
+            };
+            let record = ModuleRecord {
+                module: v8::Global::new(try_catch, module),
+                url: url.map(String::from),
+                loaded: LoadedModules::new(),
+            };
+            let index = state
+                .modules
+                .borrow_mut()
+                .push(module.get_identity_hash(), record);
+            Ok(V8Module {
+                isolate_id,
+                realm_state: Rc::downgrade(&state),
+                index,
+            })
+        })
+    }
+
+    fn module_url(&self, module: &V8Module) -> Option<String> {
+        let state = module.realm_state.upgrade()?;
+        let modules = state.modules.borrow();
+        modules.records.get(module.index)?.url.clone()
+    }
+
+    fn requested_modules(
+        &mut self,
+        module: &V8Module,
+    ) -> Completion<Vec<ModuleRequest<V8Types>>, V8Types> {
+        let (realm, module) = self.module_parts(module)?;
+        let isolate_id = self.isolate_id;
+        v8_engine_scope_with_context!(scope, self, &realm.context, {
+            let module = v8::Local::new(scope, &module);
+            let requests = module.get_module_requests();
+            Ok((0..requests.length())
+                .filter_map(|index| {
+                    let request = requests.get(scope, index)?;
+                    let request = v8::Local::<v8::ModuleRequest>::try_from(request).ok()?;
+                    Some(ModuleRequest {
+                        specifier: V8String {
+                            value: None,
+                            utf16: cache_string(scope, &request.get_specifier()),
+                        },
+                        attributes: read_import_attributes(
+                            scope,
+                            isolate_id,
+                            request.get_import_attributes(),
+                            STATIC_ATTRIBUTE_STRIDE,
+                        ),
+                    })
+                })
+                .collect())
+        })
+    }
+
+    fn loaded_module(
+        &mut self,
+        referrer: &ModuleReferrer<V8Types>,
+        request: &ModuleRequest<V8Types>,
+    ) -> Option<V8Module> {
+        self.with_loaded_modules(referrer, |loaded| {
+            loaded.get(&RequestKey::from(request)).cloned()
+        })?
+    }
+
+    fn append_loaded_module(
+        &mut self,
+        referrer: &ModuleReferrer<V8Types>,
+        request: &ModuleRequest<V8Types>,
+        module: &V8Module,
+    ) {
+        self.with_loaded_modules(referrer, |loaded| {
+            loaded.insert(RequestKey::from(request), module.clone())
+        });
+    }
+
+    fn link_module(&mut self, module: &V8Module) -> Completion<(), V8Types> {
+        let (realm, module) = self.module_parts(module)?;
+        let _current_engine = CurrentEngineGuard::enter(self);
+        let isolate_id = self.isolate_id;
+        v8_engine_scope_with_context!(scope, self, &realm.context, {
+            v8::tc_scope!(let try_catch, scope);
+            let module = v8::Local::new(try_catch, &module);
+            if module.get_status() == v8::ModuleStatus::Uninstantiated
+                && module.instantiate_module(try_catch, resolve_module_import) != Some(true)
+            {
+                return Err(caught!(
+                    try_catch,
+                    isolate_id,
+                    "module instantiation failed"
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn evaluate_module(&mut self, module: &V8Module) -> Completion<V8Promise, V8Types> {
+        let (realm, module) = self.linked_module_parts(module)?;
+        let _current_engine = CurrentEngineGuard::enter(self);
+        let isolate_id = self.isolate_id;
+        let promise = v8_engine_scope_with_context!(scope, self, &realm.context, {
+            v8::tc_scope!(let try_catch, scope);
+            let module = v8::Local::new(try_catch, &module);
+            let Some(promise) = module.evaluate(try_catch) else {
+                return Err(caught!(try_catch, isolate_id, "module evaluation failed"));
+            };
+            wrap_local_value(try_catch, isolate_id, promise)
+        });
+        V8Types::value_as_object(&promise)
+            .and_then(|promise| V8Types::object_as_promise(&promise))
+            .ok_or_else(|| self.new_type_error("module evaluation returned no promise"))
+    }
+
+    fn get_module_namespace(&mut self, module: &V8Module) -> Completion<V8Object, V8Types> {
+        let (realm, module) = self.linked_module_parts(module)?;
+        let isolate_id = self.isolate_id;
+        let namespace = v8_engine_scope_with_context!(scope, self, &realm.context, {
+            let namespace = v8::Local::new(scope, &module).get_module_namespace();
+            wrap_local_value(scope, isolate_id, namespace)
+        });
+        V8Types::value_as_object(&namespace)
+            .ok_or_else(|| self.new_type_error("module namespace is not an object"))
+    }
+
+    fn load_imported_module_hook(&self) -> Option<LoadImportedModuleHook<V8Types>> {
+        self.host_hooks.borrow().load_imported_module.clone()
+    }
+
     fn value_from_bigint(&mut self, number: i64) -> V8Value {
         let isolate_id = self.isolate_id;
         v8_engine_scope_with_context!(scope, self, &self.realm_state.realm.context, {
@@ -7068,45 +7297,14 @@ mod tests {
     }
 
     #[test]
-    fn module_import_invokes_the_load_imported_module_hook() {
-        let mut engine = V8Engine::new();
-        let hook_called = Rc::new(Cell::new(false));
-        let hook_flag = Rc::clone(&hook_called);
-        let mut hooks = HostHooks::empty();
-        hooks.load_imported_module = Some(Rc::new(move |_request, _capability| {
-            hook_flag.set(true);
-        }));
-        engine.set_host_hooks(hooks);
-        let realm = engine.current_realm();
-        let result = JsEngine::evaluate_module(
-            &mut engine,
-            "import 'virtual-module'; export const answer = 42;",
-            &realm,
-        );
-        assert!(
-            result.is_err(),
-            "synchronous instantiation of an imported module must fail"
-        );
-        assert!(
-            hook_called.get(),
-            "the load_imported_module hook must be invoked for the import"
-        );
-    }
-
-    #[test]
     fn panicking_load_imported_module_hook_does_not_unwind() {
         let mut engine = V8Engine::new();
         let mut hooks = HostHooks::empty();
-        hooks.load_imported_module = Some(Rc::new(|_request, _capability| {
+        hooks.load_imported_module = Some(Rc::new(|_, _, _, _| {
             panic!("load_imported_module hook panicked");
         }));
         engine.set_host_hooks(hooks);
-        let realm = engine.current_realm();
-        let result = JsEngine::evaluate_module(
-            &mut engine,
-            "import 'virtual-module'; export const answer = 42;",
-            &realm,
-        );
+        let result = ExecutionContext::evaluate_script(&mut engine, "import('virtual-module')");
         assert!(
             result.is_err(),
             "a panicking import hook must surface as an evaluation error, not unwind across V8"
@@ -7116,23 +7314,16 @@ mod tests {
     #[test]
     fn load_imported_module_hook_can_replace_host_hooks() {
         let mut engine = V8Engine::new();
-        let replaced = Rc::new(Cell::new(false));
         let hook_engine = Rc::new(RefCell::new(engine.handle()));
-        let replaced_flag = Rc::clone(&replaced);
         let mut hooks = HostHooks::empty();
-        hooks.load_imported_module = Some(Rc::new(move |_request, _capability| {
+        hooks.load_imported_module = Some(Rc::new(move |_, _, _, _| {
             hook_engine.borrow_mut().set_host_hooks(HostHooks::empty());
-            replaced_flag.set(true);
         }));
         engine.set_host_hooks(hooks);
-        let realm = engine.current_realm();
-        let _ = JsEngine::evaluate_module(
-            &mut engine,
-            "import 'virtual-module'; export const answer = 42;",
-            &realm,
-        );
+        let result = ExecutionContext::evaluate_script(&mut engine, "import('virtual-module')");
+        assert!(result.is_ok());
         assert!(
-            replaced.get(),
+            engine.load_imported_module_hook().is_none(),
             "the hook must be able to replace the host hooks while it runs"
         );
     }

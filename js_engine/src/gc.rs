@@ -1186,6 +1186,7 @@ mod v8_trace_impls {
         f32,
         f64,
         String,
+        crate::v8::V8Module,
     );
 
     // SAFETY: `Cell<T>` holds a `Copy` scalar, never a GC edge, so tracing

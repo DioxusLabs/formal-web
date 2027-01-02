@@ -155,4 +155,7 @@ pub trait JsTypes: Sized + 'static {
 /// <https://tc39.es/ecma262/#sec-code-realms>
 pub trait JsTypesWithRealm: JsTypes {
     type Realm: Clone;
+
+    /// <https://tc39.es/ecma262/#sec-abstract-module-records>
+    type Module: Clone + PartialEq + crate::gc::Trace;
 }

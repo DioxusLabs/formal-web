@@ -247,6 +247,11 @@ Cargo home directory.
   `StackFrame::IsConstructor`, so a one-line upstream binding (or a patch to
   the `v8` crate) is required.
 
+### Module gaps
+
+- `import.meta` has no properties.
+- A realm keeps every module parsed in it until the realm is dropped.
+
 ## WebAssembly
 
 V8 implements WebAssembly natively — no `wasm` feature is needed and

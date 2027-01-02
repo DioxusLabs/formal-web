@@ -32,6 +32,9 @@
 pub mod engine;
 pub mod enums;
 pub mod gc;
+#[cfg(test)]
+mod module_tests;
+mod modules;
 pub mod records;
 pub mod types;
 
@@ -90,8 +93,9 @@ pub use js_engine_macros::gc_struct_v8 as gc_struct;
 pub use js_engine_macros::gc_struct_quickjs as gc_struct;
 
 pub use js_engine_macros::ignore_trace;
+pub use modules::{ModuleLoadPayload, finish_loading_imported_module, load_requested_modules};
 pub use records::{
-    IteratorRecord, ModuleRequest, PromiseCapability, PromiseResolvers, PropertyDescriptor,
-    RealmIntrinsics, RootedPromiseCapability,
+    IteratorRecord, ModuleReferrer, ModuleRequest, PromiseCapability, PromiseResolvers,
+    PropertyDescriptor, RealmIntrinsics, RootedPromiseCapability,
 };
 pub use types::{JsTypes, JsTypesWithRealm};

@@ -6,7 +6,7 @@
 //! | `PromiseCapability<T>` | §27.2.1 | `promise`, `resolve`, `reject` |
 //! | `PropertyDescriptor<T>` | §6.2.5 | `value`, `writable`, `get`, `set`, `enumerable`, `configurable` |
 //! | `RealmIntrinsics<T>` | §9.1 (table 7) | 15 constructors/prototypes |
-//! | `ModuleRequest<T>` | HTML host hooks | `specifier`, `attributes` |
+//! | `ModuleRequest<T>` | §16.2.1.3 | `specifier`, `attributes` |
 //!
 //! `PropertyDescriptor<T>` is a concrete struct (NOT an associated type on
 //! `JsTypes`) because the spec's Property Descriptor is a plain record type
@@ -14,6 +14,7 @@
 
 use crate::ExecutionContext;
 use crate::JsTypes;
+use crate::JsTypesWithRealm;
 use crate::gc::GcRootHandle;
 
 /// <https://tc39.es/ecma262/#sec-iterator-record>
@@ -96,7 +97,26 @@ pub struct RealmIntrinsics<T: JsTypes> {
     pub iterator_prototype: T::JsObject,
 }
 
-/// <https://html.spec.whatwg.org/#hostloadimportedmodule>
+/// The code that requests a module.
+///
+/// A classic script is represented by its realm, so the dynamic imports of a
+/// realm's scripts share one `[[LoadedModules]]` list.
+#[cfg_attr(feature = "boa", derive(boa_gc::Finalize, boa_gc::Trace))]
+pub enum ModuleReferrer<T: JsTypesWithRealm> {
+    Module(T::Module),
+    Realm(T::Realm),
+}
+
+impl<T: JsTypesWithRealm> Clone for ModuleReferrer<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Module(module) => Self::Module(module.clone()),
+            Self::Realm(realm) => Self::Realm(realm.clone()),
+        }
+    }
+}
+
+/// <https://tc39.es/ecma262/#modulerequest-record>
 #[derive(Debug, Clone)]
 pub struct ModuleRequest<T: JsTypes> {
     pub specifier: T::JsString,

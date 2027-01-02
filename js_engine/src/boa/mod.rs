@@ -1,4 +1,5 @@
 mod engine;
+mod modules;
 mod types;
 
 pub use engine::NativeDataWrapper;
@@ -8,4 +9,5 @@ pub use engine::{
     context_as_ec, context_as_ec_ref, context_as_engine, create_builtin_fn_with_captures, ec_to_ctx,
 };
 
+pub use modules::context_builder;
 pub use types::BoaTypes;
