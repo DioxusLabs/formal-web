@@ -11,8 +11,10 @@ use crate::enums::{
     TypedArrayElementType,
 };
 use crate::gc::{PlatformData, PlatformDataMut};
+use crate::modules::ModuleLoadPayload;
 use crate::records::{
-    IteratorRecord, ModuleRequest, PromiseCapability, PromiseResolvers, RealmIntrinsics,
+    IteratorRecord, ModuleReferrer, ModuleRequest, PromiseCapability, PromiseResolvers,
+    RealmIntrinsics,
 };
 use crate::types::{JsTypes, JsTypesWithRealm};
 use crate::{Numeric, PreferredType, PropertyDescriptor, RootedPromiseCapability};
@@ -963,6 +965,57 @@ pub trait ExecutionContext<T: JsTypes + JsTypesWithRealm>: EcmascriptHost<T> {
     fn evaluate_script(&mut self, source: &str) -> Completion<T::JsValue, T>;
 
     // ────────────────────────────────────────────────────────────────────────
+    // §16.2 Modules
+    // ────────────────────────────────────────────────────────────────────────
+
+    /// <https://tc39.es/ecma262/#sec-parsemodule>
+    ///
+    /// `url` is returned by [`module_url`](Self::module_url), for the host to
+    /// resolve the specifiers of this module against.
+    fn parse_module(
+        &mut self,
+        source: &str,
+        url: Option<&str>,
+        realm: &T::Realm,
+    ) -> Completion<T::Module, T>;
+
+    /// The URL that `module` was parsed with.
+    fn module_url(&self, module: &T::Module) -> Option<String>;
+
+    /// `[[RequestedModules]]` of `module`.
+    fn requested_modules(&mut self, module: &T::Module) -> Completion<Vec<ModuleRequest<T>>, T>;
+
+    /// The module in `[[LoadedModules]]` of `referrer` for `request`.
+    fn loaded_module(
+        &mut self,
+        referrer: &ModuleReferrer<T>,
+        request: &ModuleRequest<T>,
+    ) -> Option<T::Module>;
+
+    /// Appends a record to `[[LoadedModules]]` of `referrer`.
+    fn append_loaded_module(
+        &mut self,
+        referrer: &ModuleReferrer<T>,
+        request: &ModuleRequest<T>,
+        module: &T::Module,
+    );
+
+    /// <https://tc39.es/ecma262/#sec-moduledeclarationlinking>
+    ///
+    /// The graph of `module` must be loaded, see
+    /// [`load_requested_modules`](crate::load_requested_modules).
+    fn link_module(&mut self, module: &T::Module) -> Completion<(), T>;
+
+    /// <https://tc39.es/ecma262/#sec-moduleevaluation>
+    fn evaluate_module(&mut self, module: &T::Module) -> Completion<T::Promise, T>;
+
+    /// <https://tc39.es/ecma262/#sec-getmodulenamespace>
+    fn get_module_namespace(&mut self, module: &T::Module) -> Completion<T::JsObject, T>;
+
+    /// The [`HostHooks::load_imported_module`] of this context.
+    fn load_imported_module_hook(&self) -> Option<LoadImportedModuleHook<T>>;
+
+    // ────────────────────────────────────────────────────────────────────────
     // BigInt Construction
     // ────────────────────────────────────────────────────────────────────────
 
@@ -1052,11 +1105,6 @@ pub trait JsEngine<T: JsTypes> {
     where
         T: JsTypesWithRealm;
 
-    /// <https://tc39.es/ecma262/#sec-evaluatemodule>
-    fn evaluate_module(&mut self, source: &str, realm: &T::Realm) -> Completion<T::JsObject, T>
-    where
-        T: JsTypesWithRealm;
-
     // ────────────────────────────────────────────────────────────────────────
     // §25.1 ArrayBuffer Abstract Operations — creation
     // ────────────────────────────────────────────────────────────────────────
@@ -1116,7 +1164,14 @@ pub type PromiseRejectionTrackerHook<T> =
     Rc<dyn Fn(<T as JsTypes>::Promise, PromiseRejectionOperation)>;
 pub type EnqueuePromiseJobHook<T> =
     Rc<dyn Fn(Box<dyn FnOnce()>, Option<<T as JsTypesWithRealm>::Realm>)>;
-pub type LoadImportedModuleHook<T> = Rc<dyn Fn(ModuleRequest<T>, PromiseCapability<T>)>;
+/// Starts loading the requested module and returns at once.
+///
+/// When the module or an error is available, in this call or later, the host
+/// passes the referrer, request and payload to
+/// [`finish_loading_imported_module`](crate::finish_loading_imported_module).
+pub type LoadImportedModuleHook<T> = Rc<
+    dyn Fn(&mut dyn ExecutionContext<T>, ModuleReferrer<T>, ModuleRequest<T>, ModuleLoadPayload<T>),
+>;
 
 /// <https://html.spec.whatwg.org/#javascript-specification-host-hooks>
 pub struct HostHooks<T: JsTypesWithRealm> {

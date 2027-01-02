@@ -201,4 +201,5 @@ impl JsTypes for BoaTypes {
 
 impl JsTypesWithRealm for BoaTypes {
     type Realm = boa_engine::realm::Realm;
+    type Module = boa_engine::Module;
 }

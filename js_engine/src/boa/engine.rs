@@ -15,14 +15,13 @@
 //!
 //! ## What's not yet implemented
 //!
-//! - `evaluate_module` — module loader not wired (`todo!()`)
 //! - `generator_start` — VM internal (`todo!()`)
 //!
 //! See `js_engine/src/boa/README.md` for the current backend gaps and
 //! `js_engine/README.md` for the migration plan.
 
 use boa_engine::{
-    Context, JsBigInt, JsError, JsNativeError, JsResult, JsSymbol, JsValue,
+    Context, JsBigInt, JsError, JsNativeError, JsResult, JsSymbol, JsValue, Module,
     builtins::array_buffer::AlignedVec,
     job::{GenericJob, Job},
     native_function::NativeFunction,
@@ -41,18 +40,22 @@ use boa_engine::{
     value::PreferredType as BoaPreferredType,
 };
 
-use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+use std::{cell::RefCell, collections::VecDeque, path::Path, rc::Rc};
 
 use crate::{
     Completion, EcmascriptHost, ExecutionContext, HostHooks, IntegrityLevel, IteratorKind,
     JsEngine, JsTypes, JsTypesWithRealm, Numeric, PreferredType, SharedMemoryOrder,
-    TypedArrayElementType, fatal_invariant,
+    TypedArrayElementType,
+    engine::LoadImportedModuleHook,
+    fatal_invariant,
     gc::{PlatformData, PlatformDataMut},
     records::{
-        IteratorRecord, PromiseCapability, PromiseResolvers, PropertyDescriptor, RealmIntrinsics,
+        IteratorRecord, ModuleReferrer, ModuleRequest, PromiseCapability, PromiseResolvers,
+        PropertyDescriptor, RealmIntrinsics,
     },
 };
 
+use super::modules::{self, ModuleHook, context_builder};
 use super::types::BoaTypes;
 
 /// Zero-sized marker type for "no captures" — implements `Trace` with no fields.
@@ -394,7 +397,9 @@ impl BoaContext {
 
     pub fn new() -> Self {
         Self {
-            context: Context::default(),
+            context: context_builder()
+                .build()
+                .expect("the default context options are valid"),
         }
     }
 
@@ -465,9 +470,8 @@ impl BoaContext {
         D: std::any::Any + crate::gc::Trace + 'static,
     {
         let hooks = std::rc::Rc::new(GlobalObjectHostHooks);
-        let context = boa_engine::context::ContextBuilder::new()
+        let context = context_builder()
             .host_hooks(hooks)
-            .job_executor(std::rc::Rc::new(boa_engine::job::SimpleJobExecutor::new()))
             .build()
             .map_err(|error| error.to_string())?;
         let mut engine = BoaContext::from_context(context);
@@ -629,17 +633,6 @@ impl JsEngine<BoaTypes> for BoaContext {
         )
     }
 
-    fn evaluate_module(
-        &mut self,
-        _source: &str,
-        _realm: &boa_engine::realm::Realm,
-    ) -> Completion<JsObject, BoaTypes>
-    where
-        BoaTypes: JsTypesWithRealm,
-    {
-        todo!("Boa module evaluation")
-    }
-
     // ── §25 ArrayBuffer — creation ──────────────────────────────────────
 
     fn allocate_array_buffer(
@@ -722,11 +715,13 @@ impl JsEngine<BoaTypes> for BoaContext {
 
     // ── Host Hooks ────────────────────────────────────────────────────────
 
-    fn set_host_hooks(&mut self, _hooks: HostHooks<BoaTypes>)
+    fn set_host_hooks(&mut self, hooks: HostHooks<BoaTypes>)
     where
         BoaTypes: JsTypesWithRealm,
     {
-        // TODO: store and call through hooks internally
+        // TODO: call the other hooks.
+        self.context
+            .insert_data(ModuleHook(hooks.load_imported_module));
     }
 }
 
@@ -2606,6 +2601,65 @@ impl ExecutionContext<BoaTypes> for BoaContext {
             self.context.eval(boa_engine::Source::from_bytes(source)),
             &mut self.context,
         )
+    }
+
+    // ── §16.2 Modules ───────────────────────────────────────────────────
+
+    fn parse_module(
+        &mut self,
+        source: &str,
+        url: Option<&str>,
+        realm: &Realm,
+    ) -> Completion<Module, BoaTypes> {
+        let result = modules::parse_module(source, url, realm, &mut self.context);
+        into_completion(result, &mut self.context)
+    }
+
+    fn module_url(&self, module: &Module) -> Option<String> {
+        module.path().and_then(Path::to_str).map(String::from)
+    }
+
+    fn requested_modules(
+        &mut self,
+        module: &Module,
+    ) -> Completion<Vec<ModuleRequest<BoaTypes>>, BoaTypes> {
+        let result = modules::requested_modules(module, &mut self.context);
+        into_completion(result, &mut self.context)
+    }
+
+    fn loaded_module(
+        &mut self,
+        referrer: &ModuleReferrer<BoaTypes>,
+        request: &ModuleRequest<BoaTypes>,
+    ) -> Option<Module> {
+        modules::loaded_module(referrer, request)
+    }
+
+    fn append_loaded_module(
+        &mut self,
+        referrer: &ModuleReferrer<BoaTypes>,
+        request: &ModuleRequest<BoaTypes>,
+        module: &Module,
+    ) {
+        modules::append_loaded_module(referrer, request, module);
+    }
+
+    fn link_module(&mut self, module: &Module) -> Completion<(), BoaTypes> {
+        let result = modules::link_module(module, &mut self.context);
+        into_completion(result, &mut self.context)
+    }
+
+    fn evaluate_module(&mut self, module: &Module) -> Completion<JsPromise, BoaTypes> {
+        let result = module.evaluate(&mut self.context);
+        into_completion(result, &mut self.context)
+    }
+
+    fn get_module_namespace(&mut self, module: &Module) -> Completion<JsObject, BoaTypes> {
+        Ok(module.namespace(&mut self.context))
+    }
+
+    fn load_imported_module_hook(&self) -> Option<LoadImportedModuleHook<BoaTypes>> {
+        self.context.get_data::<ModuleHook>()?.0.clone()
     }
 }
 
